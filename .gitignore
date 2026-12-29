@@ -1,0 +1,9 @@
+# Files listed here are ignored by Git.
+# "target" is where Cargo puts everything it builds. It is large and can always be rebuilt.
+/target
+
+# Notes and old hardware tests that stay on this PC only.
+/GUIDE.md
+/HANDOFF.md
+/CLAUDE.md
+/probe/

@@ -1,0 +1,196 @@
+//! THE CANVAS: what our settings window and our tray menu have in common.
+//!
+//! Both have their own frame and draw everything themselves, so the tools for
+//! that live here instead of being written twice.
+
+use crate::theme::{Colour, Theme};
+use std::mem::size_of;
+use windows::core::{Interface, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+/// Something to draw on, using Direct2D.
+pub struct Canvas {
+    factory: ID2D1Factory,
+    /// How wide the design is, in DIPs. It is stretched to fill the window.
+    design_width: f32,
+    /// `None` until needed, and again if it has to be remade.
+    target: Option<ID2D1HwndRenderTarget>,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Painted {
+    Yes,
+    /// Nothing appeared this time. Ask for a redraw.
+    TryAgain,
+}
+
+impl Canvas {
+    pub fn new(design_width: f32) -> Result<Canvas> {
+        let factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        Ok(Canvas {
+            factory,
+            design_width,
+            target: None,
+        })
+    }
+
+    /// Call this when the window has a new size.
+    pub fn resize(&mut self, window: HWND) {
+        let Some(target) = &self.target else {
+            return; // nothing made yet, so nothing to adjust
+        };
+        let size = client_size(window);
+        let dpi = 96.0 * scale(window, self.design_width);
+        if unsafe { target.Resize(&size) }.is_ok() {
+            // Direct2D multiplies every size by DPI / 96. So a higher DPI makes
+            // the whole design larger, and text stays perfectly sharp.
+            unsafe { target.SetDpi(dpi, dpi) };
+        } else {
+            self.target = None; // make a new one next time
+        }
+    }
+
+    /// Draws a window. `job` does the actual drawing.
+    pub fn paint(
+        &mut self,
+        window: HWND,
+        job: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+    ) -> Painted {
+        let had_target = self.target.is_some();
+        if self.try_paint(window, job).is_ok() {
+            return Painted::Yes;
+        }
+        // Windows sometimes says that a target is no longer usable. A new one
+        // helps then. If even a new one fails, don't keep trying forever.
+        self.target = None;
+        if had_target {
+            Painted::TryAgain
+        } else {
+            Painted::Yes
+        }
+    }
+
+    fn try_paint(
+        &mut self,
+        window: HWND,
+        job: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+    ) -> Result<()> {
+        let target = match &self.target {
+            Some(target) => target.clone(), // only copies the reference
+            None => {
+                let new = create_target(&self.factory, window, self.design_width)?;
+                self.target.insert(new).clone()
+            }
+        };
+        // Our target is a special kind of ID2D1RenderTarget; `cast` asks COM for
+        // the general interface, which is what view.rs works with.
+        let target: ID2D1RenderTarget = target.cast()?;
+        unsafe {
+            target.BeginDraw();
+            let drawn = job(&target);
+            // EndDraw must always follow BeginDraw, even if drawing failed.
+            target.EndDraw(None, None).and(drawn)
+        }
+    }
+}
+
+fn create_target(
+    factory: &ID2D1Factory,
+    window: HWND,
+    design_width: f32,
+) -> Result<ID2D1HwndRenderTarget> {
+    unsafe {
+        let dpi = 96.0 * scale(window, design_width);
+        let general = D2D1_RENDER_TARGET_PROPERTIES {
+            // Let the processor draw, not the graphics card. For a window this
+            // small it is fast enough, and it saves loading the graphics
+            // driver, which takes far more memory than all of KeyLight.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE, // nothing is see-through
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        };
+        let ours = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: window,
+            pixelSize: client_size(window),
+            ..Default::default()
+        };
+        factory.CreateHwndRenderTarget(&general, &ours)
+    }
+}
+
+/// Asks Windows for rounded corners and a shadow around our own design.
+pub fn style_frame(window: HWND) {
+    // Older versions of Windows can't do this. The window still works then, so
+    // we ignore any errors.
+    let _ = set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+    // Keeping one pixel of the original frame is what gives us the shadow.
+    let margins = MARGINS {
+        cyTopHeight: 1,
+        ..Default::default()
+    };
+    let _ = unsafe { DwmExtendFrameIntoClientArea(window, &margins) };
+}
+
+/// Colours the thin line around the window.
+pub fn colour_edge(window: HWND, night: bool) {
+    let edge: Colour = Theme::at(if night { 1.0 } else { 0.0 }).key_side;
+    // Windows wants it as 0x00BBGGRR: blue, green and red in one number.
+    let part = |x: f32| (x * 255.0).round() as u32;
+    let number = part(edge.r) | part(edge.g) << 8 | part(edge.b) << 16;
+    let _ = set_attribute(window, DWMWA_BORDER_COLOR, &number);
+}
+
+/// `<T>` makes this work for any type of value, like a template in C++.
+fn set_attribute<T>(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: &T) -> Result<()> {
+    let pointer = value as *const T as *const _;
+    unsafe { DwmSetWindowAttribute(window, attribute, pointer, size_of::<T>() as u32) }
+}
+
+/// Mouse messages pack two 16-bit numbers into `lparam`: x and y.
+pub fn position(lparam: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    }
+}
+
+/// The size of the window in real pixels.
+fn client_size(window: HWND) -> D2D_SIZE_U {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut rect) };
+    D2D_SIZE_U {
+        width: rect.right.max(1) as u32,
+        height: rect.bottom.max(1) as u32,
+    }
+}
+
+/// How many real pixels one DIP of our design takes up in this window.
+fn scale(window: HWND, design_width: f32) -> f32 {
+    client_size(window).width as f32 / design_width
+}
+
+/// Turns real pixels into the DIPs that view.rs works with.
+pub fn to_dips(window: HWND, design_width: f32, spot: POINT) -> (f32, f32) {
+    let scale = scale(window, design_width);
+    (spot.x as f32 / scale, spot.y as f32 / scale)
+}

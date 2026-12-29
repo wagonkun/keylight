@@ -1,0 +1,57 @@
+# Cargo.toml is the project's "ID card". Cargo (Rust's build tool) reads it
+# to learn the project's name, its version and which libraries it needs.
+# Coming from Python: think of pyproject.toml, with cargo doing the job of pip.
+
+[package]
+name = "keylight"
+version = "0.1.0"
+license = "MIT"
+# The "edition" is which set of Rust language rules to use. 2021 is a stable, common choice.
+edition = "2021"
+
+# A library that only build.rs uses: it puts the logo inside the .exe.
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+# The program itself has no tests; they are all in the library (see src/lib.rs).
+[[bin]]
+name = "keylight"
+path = "src/main.rs"
+test = false
+
+# `windows` is Microsoft's own library for calling Windows from Rust.
+# It is enormous, so we list only the parts ("features") we need.
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation", # is a device built in?
+    "Win32_Devices_Properties",
+    "Win32_Graphics_Direct2D", # drawing the settings window
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite", # drawing text
+    "Win32_Graphics_Dwm",   # rounded corners and shadow
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",   # needed to create a window
+    "Win32_Security",       # is a program running as administrator?
+    "Win32_Storage_FileSystem", # opening the keyboard light's driver
+    "Win32_System_Com",     # COM: how Windows components talk to each other
+    "Win32_System_Diagnostics_Debug", # notices crashes
+    "Win32_System_IO",      # talking to the keyboard light's driver
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",   # tells us when the screen turns on
+    "Win32_System_Registry", # Windows' settings, such as dark mode
+    "Win32_System_RemoteDesktop", # is another user logged in as well?
+    "Win32_System_SystemServices",
+    "Win32_System_Threading", # only one KeyLight at a time
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",       # sharp on every screen scaling
+    "Win32_UI_Input",       # Raw Input: which device was used?
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",       # the tray icon
+    "Win32_UI_WindowsAndMessaging", # windows and their messages
+]
+
+# Points and sizes for Direct2D. It belongs to the `windows` library.
+[dependencies.windows-numerics]
+version = "0.101.0"

@@ -1,0 +1,61 @@
+# KeyLight
+
+A small Windows app that turns your laptop's keyboard light on while you type and off when you stop.
+
+![KeyLight's settings window](docs/settings.png)
+
+## What it does
+
+- **Follows your typing.** The light goes off a few seconds after your last key press. You choose how long, and how bright.
+- **Fn+Space still works.** Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
+- **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse.
+- **Small and quiet.** One file of about 0.6 MB, no administrator rights, and almost no processor time.
+
+## Supported laptops
+
+Windows has no general way to control a keyboard light, so every brand needs its own small driver inside KeyLight.
+
+| Laptop | Status |
+|---|---|
+| Lenovo LOQ 15APH8 | Works, tested |
+| Other Lenovo laptops with an off / dim / bright white light | May work, not tested |
+| Other brands | Not supported yet |
+
+On an unsupported laptop, KeyLight says so and leaves the light alone.
+
+## Privacy
+
+KeyLight notices *that* you type, not *what* you type. The keys that light up in its own window are only seen while that window is in front. Nothing about your keys is saved or sent anywhere, and KeyLight never uses the internet.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) with the MSVC toolchain, on Windows 11.
+
+```powershell
+cargo test
+cargo run --release
+```
+
+`keylight.exe` is its own installer. Open it and choose **Install**, or **Just run it** to try it first. It installs for your account only, and you can remove it in Settings > Apps > Installed apps.
+
+To try the window without touching the real light:
+
+```powershell
+cargo run --example preview night
+```
+
+## Adding a laptop brand
+
+1. Copy `src/light/lenovo.rs` and change what is specific to Lenovo.
+2. Add your file and its `connect` function to `src/light.rs`.
+3. Run `cargo run --example check_light` on that laptop. The light should go dim, bright and off, and then back to how it was.
+
+Never guess the numbers you send: they go straight to the hardware.
+
+## Thanks
+
+The codes for Lenovo's driver come from the work of [Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit). KeyLight isn't affiliated with Lenovo.
+
+## License
+
+[MIT](LICENSE)

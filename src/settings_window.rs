@@ -1,0 +1,837 @@
+//! THE SETTINGS WINDOW: turns clicks and key presses into changes, and runs the
+//! animations. What it all looks like is decided in view.rs.
+//!
+//! This file doesn't know about the keyboard light. When you change something it
+//! calls a function it was given (`on_action`), and ui.rs does the rest.
+
+use crate::canvas::{colour_edge, position, style_frame, to_dips, Canvas, Painted};
+use crate::little_keyboard::{scan_code, Held};
+use crate::logic::{Contact, Level, Mode};
+use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
+use crate::view::{self, Control, Fonts, Look, Model, CONTROLS};
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::rc::Rc;
+use std::time::Instant;
+use windows::core::{w, Result, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_THICKFRAME.0,
+);
+/// How close to the edge (in DIPs) you can grab the window to resize it, and how
+/// far from a corner that still counts as the corner.
+const EDGE: f32 = 6.0;
+const CORNER: f32 = 16.0;
+/// Our name for the timer that drives the animations.
+const ANIMATION: usize = 1;
+
+/// What you did in the window.
+#[derive(Clone, Copy)]
+pub enum Action {
+    /// `finished` is false while you are still dragging a slider.
+    Change {
+        settings: Settings,
+        finished: bool,
+    },
+    Pause,
+    Resume,
+}
+
+struct SettingsWindow {
+    window: HWND,
+    model: Model,
+    /// What is on screen now. It moves step by step towards what `model` asks for.
+    look: Look,
+    hover: Option<Control>,
+    press: Option<Control>,
+    /// The keys you are holding down, to light them up on the little keyboard.
+    held: Held,
+    /// When the last animation step was drawn. `None` = nothing is moving.
+    last_step: Option<Instant>,
+    /// Is an edge being dragged?
+    resizing: bool,
+    /// `Rc` lets several places share one value, by counting who still uses it.
+    /// (Python does this for every value; in C++ it is `shared_ptr`.)
+    on_action: Rc<dyn Fn(Action)>,
+    fonts: Fonts,
+    canvas: Canvas,
+}
+
+// Only one settings window can be open, and it lives here while it is.
+// `RefCell` checks the borrowing rules while the program runs instead of while
+// it compiles: only one place at a time may change what is inside.
+thread_local! {
+    static OPEN: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
+}
+
+/// Runs `job` on the open window. Returns `None` if there is no window, or if we
+/// are already busy with it: Windows sometimes sends a message while we are
+/// still handling another one, and then it's best to leave things alone.
+fn with_open<R>(job: impl FnOnce(&mut SettingsWindow) -> R) -> Option<R> {
+    OPEN.with(|open| open.try_borrow_mut().ok()?.as_mut().map(job))
+}
+
+/// Opens the window, or brings it to the front if it is open already.
+pub fn open(model: Model, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
+    if let Some(window) = with_open(|open| open.window) {
+        unsafe {
+            let _ = ShowWindow(window, SW_RESTORE);
+            let _ = SetForegroundWindow(window);
+        }
+        return Ok(window);
+    }
+
+    unsafe {
+        let program = GetModuleHandleW(None)?;
+        let class_name = w!("KeyLightSettings");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_procedure),
+            hInstance: program.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The logo, for the taskbar and Alt+Tab. build.rs stores it as number 1.
+            // (The preview has no logo; `unwrap_or_default` then means "none".)
+            hIcon: LoadIconW(Some(program.into()), PCWSTR(1 as _)).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&class); // fails harmlessly the second time
+
+        // Prepare everything that can fail before the window exists.
+        let fonts = Fonts::load()?;
+        let canvas = Canvas::new(view::WIDTH)?;
+
+        let percent = model.settings.window_percent;
+        let (width, height) = window_size(GetDpiForSystem(), percent);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            w!("KeyLight"),
+            STYLE,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            Some(program.into()),
+            None,
+        )?;
+        // Only now do we know which screen the window is on, so correct the size
+        // for its scaling, and put the window in the middle.
+        let (width, _) = window_size(GetDpiForWindow(window), percent);
+        let screen = work_area(window);
+        let width = width.min(widest(screen));
+        let height = height_for(width);
+        let x = (screen.left + screen.right - width) / 2;
+        let y = (screen.top + screen.bottom - height) / 2;
+        let _ = SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER);
+        style_frame(window);
+        let state = SettingsWindow {
+            window,
+            model,
+            look: Look::goal(&model, None, None, &Held::NONE),
+            hover: None,
+            press: None,
+            held: Held::NONE,
+            last_step: None,
+            resizing: false,
+            on_action,
+            fonts,
+            canvas,
+        };
+        colour_edge(window, model.night);
+        OPEN.with(|open| *open.borrow_mut() = Some(state));
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = SetForegroundWindow(window);
+        Ok(window)
+    }
+}
+
+/// The open window, if there is one.
+pub fn window() -> Option<HWND> {
+    with_open(|open| open.window)
+}
+
+/// Closes the window, if it is open.
+pub fn close() {
+    if let Some(window) = window() {
+        let _ = unsafe { DestroyWindow(window) };
+    }
+}
+
+/// Shows other settings, for when a change turned out to be impossible.
+pub fn show_settings(settings: Settings) {
+    with_open(|open| {
+        open.model.settings = settings;
+        open.refresh();
+    });
+}
+
+/// Tells the window what KeyLight and the light are doing now.
+pub fn show_state(mode: Mode, light: Level, contact: Contact) {
+    with_open(|open| {
+        open.model.mode = mode;
+        open.model.light = light;
+        open.model.contact = contact;
+        open.refresh();
+    });
+}
+
+/// Does Windows itself use dark mode for apps?
+pub fn windows_uses_dark_mode() -> bool {
+    // The REGISTRY is Windows' own database of settings.
+    let mut light: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut _ as *mut _),
+            Some(&mut size),
+        )
+    };
+    result.is_ok() && light == 0
+}
+
+/// Has animation been switched off in Windows' accessibility settings?
+fn animations_are_off() -> bool {
+    let mut on = BOOL::from(true);
+    let pointer = &mut on as *mut _ as *mut _;
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(pointer),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_ok() && !on.as_bool()
+}
+
+/// The window's size in real pixels.
+fn window_size(dpi: u32, percent: u32) -> (i32, i32) {
+    // DPI = dots per inch. 96 means 100 %, 144 means 150 %.
+    let scale = dpi as f32 / 96.0 * percent as f32 / 100.0;
+    let width = (view::WIDTH * scale).round() as i32;
+    (width, height_for(width))
+}
+
+/// The window always keeps its shape, so the width decides the height.
+fn height_for(width: i32) -> i32 {
+    (width as f32 * view::HEIGHT / view::WIDTH).round() as i32
+}
+
+/// The part of the screen that isn't covered by the taskbar.
+pub fn work_area(window: HWND) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            // Windows doesn't say. Use the whole main screen instead.
+            info.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
+            info.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+    }
+    info.rcWork
+}
+
+/// The widest the window can be and still fit in this part of the screen.
+fn widest(screen: RECT) -> i32 {
+    let height = screen.bottom - screen.top;
+    let for_height = (height as f32 * view::WIDTH / view::HEIGHT) as i32;
+    for_height.min(screen.right - screen.left)
+}
+
+/// Which edge or corner is at this spot (in DIPs)? The answer is one of Windows'
+/// hit-test codes, or `None` if you aren't near the edge.
+fn edge_at(x: f32, y: f32, height: f32) -> Option<u32> {
+    let near = |distance: f32| distance < EDGE;
+    let (right, bottom) = (view::WIDTH - x, height - y);
+    if !(near(x) || near(y) || near(right) || near(bottom)) {
+        return None;
+    }
+    // Corners reach a bit further along the edges, so they are easy to grab.
+    let (l, t) = (x < CORNER, y < CORNER);
+    let (r, b) = (right < CORNER, bottom < CORNER);
+    Some(match (l, t, r, b) {
+        (true, true, ..) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, _, true, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTLEFT,
+        (_, true, ..) => HTTOP,
+        (_, _, true, _) => HTRIGHT,
+        _ => HTBOTTOM,
+    })
+}
+
+/// Corrects the size while you drag an edge, so that the window keeps its shape
+/// and stays between `min` and `max` wide. The opposite side stays where it is.
+fn keep_shape(rect: RECT, edge: u32, min: i32, max: i32) -> RECT {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    // Dragging the top or bottom edge means you are choosing the height.
+    let wanted = if edge == WMSZ_TOP || edge == WMSZ_BOTTOM {
+        (height as f32 * view::WIDTH / view::HEIGHT).round() as i32
+    } else {
+        width
+    };
+    let width = wanted.min(max).max(min);
+    let height = height_for(width);
+    let mut new = rect;
+    if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+        new.left = rect.right - width;
+    } else {
+        new.right = rect.left + width;
+    }
+    if matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+        new.top = rect.bottom - height;
+    } else {
+        new.bottom = rect.top + height;
+    }
+    new
+}
+
+impl SettingsWindow {
+    // --- Drawing and animation ---
+
+    /// Something changed: start moving towards the new look.
+    fn refresh(&mut self) {
+        if animations_are_off() {
+            self.look = self.goal();
+        } else if self.last_step.is_none() {
+            self.last_step = Some(Instant::now());
+            // Ask for a WM_TIMER message about 60 times a second. The timer only
+            // runs while something moves, so an idle window costs nothing.
+            unsafe { SetTimer(Some(self.window), ANIMATION, 15, None) };
+        }
+        self.redraw();
+    }
+
+    fn goal(&self) -> Look {
+        Look::goal(&self.model, self.hover, self.press, &self.held)
+    }
+
+    fn animate(&mut self) {
+        let now = Instant::now();
+        let before = self.last_step.replace(now).unwrap_or(now);
+        let goal = self.goal();
+        let moving = self.look.step(&goal, (now - before).as_secs_f32());
+        if !moving {
+            self.last_step = None;
+            let _ = unsafe { KillTimer(Some(self.window), ANIMATION) };
+        }
+        self.redraw();
+    }
+
+    /// Asks Windows to send us WM_PAINT soon.
+    fn redraw(&self) {
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    fn paint(&mut self) {
+        let (fonts, model, look) = (&self.fonts, &self.model, &self.look);
+        let painted = self
+            .canvas
+            .paint(self.window, |target| view::draw(target, fonts, model, look));
+        if painted == Painted::TryAgain {
+            self.redraw();
+        }
+    }
+
+    /// You let go of the window. If you were resizing it, remember the new size.
+    fn let_go(&mut self) -> Option<Action> {
+        // Windows also calls this after a move. The window may be smaller than
+        // you chose, to fit on this screen, and that isn't worth remembering.
+        if !std::mem::take(&mut self.resizing) {
+            return None;
+        }
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(self.window, &mut rect).ok()? };
+        let (normal, _) = window_size(unsafe { GetDpiForWindow(self.window) }, 100);
+        let percent = (rect.right as f32 / normal as f32 * 100.0).round() as u32;
+        let percent = percent.clamp(WINDOW_LIMITS.0, WINDOW_LIMITS.1);
+        if percent == self.model.settings.window_percent {
+            return None; // the same size as before
+        }
+        self.model.settings.window_percent = percent;
+        Some(self.changed(true))
+    }
+
+    // --- Mouse ---
+
+    fn mouse_moved(&mut self, x: f32, y: f32) -> Option<Action> {
+        // Ask Windows to tell us when the mouse leaves the window.
+        let mut request = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.window,
+            dwHoverTime: 0,
+        };
+        let _ = unsafe { TrackMouseEvent(&mut request) };
+
+        self.point_at(view::control_at(x, y));
+        // While a slider is held down, moving the mouse drags it.
+        match self.press {
+            Some(slider @ (Control::TypingTime | Control::OverrideTime)) => self.drag(slider, x),
+            _ => None,
+        }
+    }
+
+    fn point_at(&mut self, control: Option<Control>) {
+        if self.hover != control {
+            self.hover = control;
+            self.refresh();
+        }
+    }
+
+    fn mouse_pressed(&mut self, x: f32, y: f32) -> Option<Action> {
+        self.model.focus = None; // hide the focus ring when you use the mouse
+        self.press = view::control_at(x, y);
+        self.refresh();
+        match self.press {
+            Some(slider @ (Control::TypingTime | Control::OverrideTime)) => self.drag(slider, x),
+            _ => None,
+        }
+    }
+
+    fn mouse_released(&mut self, x: f32, y: f32) -> Option<Action> {
+        // `take` gets the value out and leaves `None` behind.
+        let pressed = self.press.take()?;
+        self.refresh();
+        match pressed {
+            Control::TypingTime | Control::OverrideTime => Some(self.changed(true)),
+            // Only counts if you let go on the same control. Moving away first is
+            // the usual way to change your mind.
+            _ if view::control_at(x, y) == Some(pressed) => self.activate(pressed),
+            _ => None,
+        }
+    }
+
+    /// Sets a slider to where the mouse is.
+    fn drag(&mut self, slider: Control, x: f32) -> Option<Action> {
+        let part = view::slider_fraction(x);
+        let ((min, max), step) = slider_range(slider);
+        let steps = (part * (max - min) as f32 / step as f32).round() as u32;
+        self.set_slider(slider, min + steps * step, false)
+    }
+
+    // --- Keyboard ---
+
+    /// Lights up a key on the little keyboard for as long as you hold it.
+    fn key_went_down(&mut self, code: u16) {
+        if let Some(place) = self.held.press(code) {
+            self.look.light_key(place);
+            self.refresh();
+        }
+    }
+
+    fn key_came_up(&mut self, code: u16) {
+        if self.held.release(code) {
+            self.refresh();
+        }
+    }
+
+    /// Another window is in front now, so we won't hear about keys coming up.
+    fn forget_keys(&mut self) {
+        self.held = Held::NONE;
+        self.refresh();
+    }
+
+    fn key_pressed(&mut self, key: VIRTUAL_KEY, shift: bool) -> Option<Action> {
+        let slider = match self.model.focus {
+            Some(c @ (Control::TypingTime | Control::OverrideTime)) => Some(c),
+            _ => None,
+        };
+        match (key, slider) {
+            (VK_TAB, _) => {
+                let count = CONTROLS.len();
+                let here = self
+                    .model
+                    .focus
+                    .and_then(|focus| CONTROLS.iter().position(|&c| c == focus));
+                // `%` (remainder) makes it go round: after the last comes the first.
+                let next = match (here, shift) {
+                    (None, false) => 0,
+                    (None, true) => count - 1,
+                    (Some(i), false) => (i + 1) % count,
+                    (Some(i), true) => (i + count - 1) % count,
+                };
+                self.model.focus = Some(CONTROLS[next]);
+                self.redraw();
+                None
+            }
+            (VK_SPACE | VK_RETURN, None) => {
+                let control = self.model.focus?;
+                self.look.tap(control);
+                self.refresh();
+                self.activate(control)
+            }
+            (VK_LEFT | VK_DOWN, Some(slider)) => self.nudge(slider, -1),
+            (VK_RIGHT | VK_UP, Some(slider)) => self.nudge(slider, 1),
+            (VK_HOME, Some(slider)) => self.set_slider(slider, 0, true),
+            (VK_END, Some(slider)) => self.set_slider(slider, u32::MAX, true),
+            (VK_ESCAPE, _) => self.activate(Control::Close),
+            _ => None,
+        }
+    }
+
+    fn nudge(&mut self, slider: Control, direction: i32) -> Option<Action> {
+        let (_, step) = slider_range(slider);
+        let now = match slider {
+            Control::TypingTime => self.model.settings.typing_seconds,
+            _ => self.model.settings.override_seconds,
+        };
+        // "saturating" = stop at zero instead of going below it.
+        let value = now.saturating_add_signed(direction * step as i32);
+        self.set_slider(slider, value, true)
+    }
+
+    // --- Changes ---
+
+    fn set_slider(&mut self, slider: Control, value: u32, finished: bool) -> Option<Action> {
+        let ((min, max), _) = slider_range(slider);
+        let value = value.clamp(min, max);
+        let settings = &mut self.model.settings;
+        let place = match slider {
+            Control::TypingTime => &mut settings.typing_seconds,
+            _ => &mut settings.override_seconds,
+        };
+        if *place == value {
+            return None;
+        }
+        *place = value;
+        self.redraw();
+        Some(self.changed(finished))
+    }
+
+    fn changed(&self, finished: bool) -> Action {
+        Action::Change {
+            settings: self.model.settings,
+            finished,
+        }
+    }
+
+    /// A control was clicked, or chosen with the keyboard.
+    fn activate(&mut self, control: Control) -> Option<Action> {
+        // `PostMessageW` puts a message in our own queue, for after this one.
+        // Closing right here would remove the window while we're still using it.
+        let post = |message: u32, value: u32| {
+            let value = WPARAM(value as usize);
+            let _ = unsafe { PostMessageW(Some(self.window), message, value, LPARAM(0)) };
+        };
+        let settings = &mut self.model.settings;
+        let sources = &mut settings.sources;
+        match control {
+            Control::Pause if self.model.mode == Mode::Automatic => return Some(Action::Pause),
+            Control::Pause => return Some(Action::Resume),
+            Control::Minimise => {
+                post(WM_SYSCOMMAND, SC_MINIMIZE);
+                return None;
+            }
+            Control::Close => {
+                post(WM_CLOSE, 0);
+                return None;
+            }
+            Control::TypingTime | Control::OverrideTime => return None,
+            Control::Dim => settings.brightness = Level::Dim,
+            Control::Bright => settings.brightness = Level::Bright,
+            // `x = !x` flips true and false.
+            Control::ThisLaptop => sources.built_in_keyboard = !sources.built_in_keyboard,
+            Control::OtherKeys => sources.external_keyboards = !sources.external_keyboards,
+            Control::Touchpad => sources.touchpad = !sources.touchpad,
+            Control::Mouse => sources.mouse = !sources.mouse,
+            Control::StartWithWindows => settings.start_with_windows = !settings.start_with_windows,
+            Control::DayNight => {
+                self.model.night = !self.model.night;
+                settings.night = Some(self.model.night);
+                colour_edge(self.window, self.model.night);
+            }
+        }
+        self.refresh();
+        Some(self.changed(true))
+    }
+
+    /// Windows' own light/dark setting may have changed. Follow it, unless you
+    /// have made your own choice.
+    fn follow_windows_theme(&mut self) {
+        if self.model.settings.night.is_none() {
+            self.model.night = windows_uses_dark_mode();
+            colour_edge(self.window, self.model.night);
+            self.refresh();
+        }
+    }
+}
+
+/// A slider's limits, and how much one step is.
+fn slider_range(slider: Control) -> ((u32, u32), u32) {
+    match slider {
+        Control::TypingTime => (TYPING_LIMITS, 1),
+        _ => (OVERRIDE_LIMITS, 10),
+    }
+}
+
+extern "system" fn window_procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let done = LRESULT(0);
+    match message {
+        WM_PAINT => {
+            // Tell Windows we are dealing with it. This comes first, so that a
+            // redraw requested while painting isn't cancelled by it.
+            let _ = unsafe { ValidateRect(Some(window), None) };
+            with_open(|open| open.paint());
+            done
+        }
+        WM_TIMER if wparam.0 == ANIMATION => {
+            with_open(|open| open.animate());
+            done
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = dips(window, position(lparam));
+            tell_app(with_open(|open| open.mouse_moved(x, y)));
+            done
+        }
+        WM_MOUSELEAVE => {
+            with_open(|open| open.point_at(None));
+            done
+        }
+        WM_LBUTTONDOWN => {
+            // Keep getting mouse messages, even if you drag out of the window.
+            unsafe { SetCapture(window) };
+            let (x, y) = dips(window, position(lparam));
+            tell_app(with_open(|open| open.mouse_pressed(x, y)));
+            done
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = dips(window, position(lparam));
+            tell_app(with_open(|open| open.mouse_released(x, y)));
+            let _ = unsafe { ReleaseCapture() };
+            done
+        }
+        // Something interrupted a click, for example Alt+Tab.
+        WM_CAPTURECHANGED => {
+            tell_app(with_open(|open| {
+                let pressed = open.press.take()?;
+                open.refresh();
+                // A half-finished drag still counts, so save where it ended.
+                matches!(pressed, Control::TypingTime | Control::OverrideTime)
+                    .then(|| open.changed(true))
+            }));
+            done
+        }
+        WM_KEYDOWN => {
+            let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            tell_app(with_open(|open| {
+                open.key_went_down(scan_code(lparam.0));
+                open.key_pressed(key, shift)
+            }));
+            done
+        }
+        WM_KEYUP => {
+            with_open(|open| open.key_came_up(scan_code(lparam.0)));
+            done
+        }
+        // Keys pressed together with Alt, and Alt itself. Windows also needs these,
+        // for example for Alt+F4.
+        WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let code = scan_code(lparam.0);
+            with_open(|open| match message {
+                WM_SYSKEYDOWN => open.key_went_down(code),
+                _ => open.key_came_up(code),
+            });
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        // Pressing Alt alone would open a menu, and we don't have one. Windows would
+        // wait for you to choose from it, and the next key would be lost.
+        WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU && lparam.0 == 0 => done,
+        WM_KILLFOCUS => {
+            with_open(|open| open.forget_keys());
+            done
+        }
+        // "How much room do the title bar and borders need?" None: we draw our own.
+        WM_NCCALCSIZE => done,
+        // -1 stops Windows from drawing its own title bar when we lose focus.
+        WM_NCACTIVATE => unsafe { DefWindowProcW(window, message, wparam, LPARAM(-1)) },
+        // "What is at this spot?" Calling the top strip a title bar makes Windows
+        // let you drag the window by it.
+        WM_NCHITTEST => {
+            let mut spot = position(lparam);
+            let _ = unsafe { ScreenToClient(window, &mut spot) };
+            let (x, y) = dips(window, spot);
+            let mut rect = RECT::default();
+            let _ = unsafe { GetClientRect(window, &mut rect) };
+            let corner = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            if let Some(edge) = edge_at(x, y, dips(window, corner).1) {
+                return LRESULT(edge as isize);
+            }
+            let on_title_bar = y < view::TITLE_BAR && x < view::TITLE_BUTTONS;
+            LRESULT(if on_title_bar { HTCAPTION } else { HTCLIENT } as isize)
+        }
+        WM_ERASEBKGND => LRESULT(1), // we draw every pixel ourselves
+        // The window moved to a screen with a different scaling.
+        WM_DPICHANGED => {
+            // `lparam` is the address of the position Windows suggests.
+            let suggested = unsafe { *(lparam.0 as *const RECT) };
+            let (x, y) = (suggested.left, suggested.top);
+            let width = (suggested.right - suggested.left).min(widest(work_area(window)));
+            let height = height_for(width);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = unsafe { SetWindowPos(window, None, x, y, width, height, flags) };
+            done
+        }
+        // You are dragging an edge. `lparam` is the address of the size Windows is
+        // about to use, and we may change it. TRUE (1) says that we did.
+        WM_SIZING => {
+            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            let dpi = unsafe { GetDpiForWindow(window) };
+            let (min, _) = window_size(dpi, WINDOW_LIMITS.0);
+            let (max, _) = window_size(dpi, WINDOW_LIMITS.1);
+            with_open(|open| open.resizing = true);
+            *rect = keep_shape(
+                *rect,
+                wparam.0 as u32,
+                min,
+                max.min(widest(work_area(window))),
+            );
+            LRESULT(1)
+        }
+        // Double-clicking an edge would make Windows stretch the window from the top
+        // to the bottom of the screen, and ours has to keep its shape.
+        WM_NCLBUTTONDBLCLK => done,
+        WM_SIZE => {
+            with_open(|open| {
+                open.canvas.resize(window);
+                open.redraw();
+            });
+            done
+        }
+        WM_EXITSIZEMOVE => {
+            tell_app(with_open(|open| open.let_go()));
+            done
+        }
+        WM_SETTINGCHANGE => {
+            with_open(|open| open.follow_windows_theme());
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_DESTROY => {
+            // Take the state out first and drop it afterwards, when nothing is
+            // borrowed any more.
+            let state = OPEN.with(|open| open.try_borrow_mut().ok().and_then(|mut o| o.take()));
+            drop(state);
+            done
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// Turns real pixels into the DIPs that view.rs works with.
+fn dips(window: HWND, spot: POINT) -> (f32, f32) {
+    to_dips(window, view::WIDTH, spot)
+}
+
+/// Passes what you did on to the rest of the app.
+///
+/// By now `with_open` has finished, so the app is free to call `show_state`.
+/// Calling it from inside would mean borrowing the window twice.
+fn tell_app(action: Option<Option<Action>>) {
+    // `flatten` turns "maybe a maybe" into a plain "maybe".
+    if let Some(action) = action.flatten() {
+        if let Some(on_action) = with_open(|open| open.on_action.clone()) {
+            on_action(action);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizing_keeps_the_shape_and_the_opposite_side() {
+        let start = RECT {
+            left: 100,
+            top: 100,
+            right: 700, // dragged to 600 wide
+            bottom: 200,
+        };
+        let new = keep_shape(start, WMSZ_RIGHT, 300, 900);
+        assert_eq!((new.left, new.top, new.right), (100, 100, 700));
+        assert_eq!(new.bottom - new.top, height_for(600));
+        // From the top left corner, the lower right corner must not move.
+        let new = keep_shape(start, WMSZ_TOPLEFT, 300, 500);
+        assert_eq!((new.right, new.bottom), (700, 200));
+        assert_eq!(new.right - new.left, 500); // no wider than allowed
+    }
+
+    #[test]
+    fn every_edge_keeps_the_shape() {
+        let start = RECT {
+            left: 0,
+            top: 0,
+            right: 460,
+            bottom: 996, // 1.5 times the normal height
+        };
+        // Up and down, the height decides, and the opposite side stays put.
+        let new = keep_shape(start, WMSZ_BOTTOM, 300, 900);
+        assert_eq!((new.top, new.right, new.bottom), (0, 690, 996));
+        let new = keep_shape(start, WMSZ_TOP, 300, 900);
+        assert_eq!((new.top, new.right, new.bottom), (0, 690, 996));
+        let new = keep_shape(start, WMSZ_LEFT, 500, 900);
+        assert_eq!((new.left, new.right), (-40, 460)); // no narrower than allowed
+    }
+
+    #[test]
+    fn the_window_fits_on_low_and_on_narrow_screens() {
+        let screen = |right, bottom| RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        assert!(height_for(widest(screen(1536, 816))) <= 816);
+        assert_eq!(widest(screen(400, 2000)), 400);
+    }
+
+    #[test]
+    fn no_control_lies_under_an_edge() {
+        for control in view::CONTROLS {
+            let place = view::place(control);
+            for (x, y) in [(place.left, place.top), (place.right, place.bottom)] {
+                assert_eq!(edge_at(x, y, view::HEIGHT), None, "{control:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_edges_resize() {
+        let (w, h) = (view::WIDTH, view::HEIGHT);
+        assert_eq!(edge_at(w / 2.0, h / 2.0, h), None);
+        assert_eq!(edge_at(2.0, h / 2.0, h), Some(HTLEFT));
+        assert_eq!(edge_at(w - 2.0, h - 10.0, h), Some(HTBOTTOMRIGHT));
+        assert_eq!(edge_at(w / 2.0, h - 1.0, h), Some(HTBOTTOM));
+    }
+}
