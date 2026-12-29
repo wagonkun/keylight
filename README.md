@@ -10,7 +10,17 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 - **Fn+Space still works.** Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
 - **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse.
 - **Lives in the tray.** Click its icon to show the settings window, and click again to put it away. Right-click for Pause and Exit.
-- **Small and quiet.** One file of about 0.6 MB, about 1 MB of memory while only the tray icon shows, no administrator rights, and almost no processor time.
+- **Small and quiet.** One small file, very little memory, almost no processor time, and no administrator rights.
+
+## Space and memory
+
+| | KeyLight uses |
+|---|---|
+| Disk space | About 0.6 MB: one file, plus a tiny settings file and shortcuts |
+| Memory, in the tray | Under 1 MB |
+| Memory, with the settings window open | About 10 MB, given back when you close it |
+
+Measured with version 0.1.2 on Windows 11. The memory is what Task Manager shows. Windows also sets aside about 5 MB for KeyLight while it is in the tray, most of which isn't in use.
 
 ## Supported laptops
 
