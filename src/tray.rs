@@ -3,11 +3,13 @@
 use crate::logic::{Contact, Level, Mode};
 use std::cell::Cell;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIcon, DestroyIcon, GetSystemMetrics, HICON, SM_CXSMICON, WM_APP, WM_CONTEXTMENU,
@@ -16,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// The message Windows sends us when you use the icon. Numbers from WM_APP
 /// upwards are free for programs to use for their own messages.
 pub const WM_TRAY: u32 = WM_APP + 1;
+/// Our number for the icon. A program can have several.
+const ICON: u32 = 1;
 
 pub struct Tray {
     window: HWND,
@@ -76,6 +80,21 @@ impl Tray {
         self.added.get()
     }
 
+    /// The middle of the icon on the screen. `None` if Windows doesn't tell us.
+    pub fn place(&self) -> Option<POINT> {
+        let icon = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.window,
+            uID: ICON,
+            ..Default::default()
+        };
+        let r = unsafe { Shell_NotifyIconGetRect(&icon) }.ok()?;
+        Some(POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })
+    }
+
     /// Takes the icon away. Without this, a dead icon would stay in the taskbar
     /// until you move the mouse over it.
     pub fn remove(&self) {
@@ -92,7 +111,7 @@ impl Tray {
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.window,
-            uID: 1,
+            uID: ICON,
             ..Default::default()
         }
     }
@@ -101,7 +120,7 @@ impl Tray {
 /// What you did with the icon.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayEvent {
-    Open,
+    Click,
     /// Show the menu at this spot (in real pixels).
     Menu {
         x: i32,
@@ -114,7 +133,7 @@ pub fn decode(wparam: WPARAM, lparam: LPARAM) -> Option<TrayEvent> {
     // The lower 16 bits of `lparam` say what happened to the icon.
     let what = lparam.0 as u32 & 0xFFFF;
     if what == NIN_SELECT || what == NIN_SELECT | NINF_KEY {
-        Some(TrayEvent::Open) // clicked, or chosen with the keyboard
+        Some(TrayEvent::Click) // clicked, or chosen with the keyboard
     } else if what == WM_CONTEXTMENU {
         // `wparam` holds the position: x in the lower half, y in the upper. They
         // can be negative, on a second screen to the left of the main one.
@@ -125,6 +144,14 @@ pub fn decode(wparam: WPARAM, lparam: LPARAM) -> Option<TrayEvent> {
     } else {
         None
     }
+}
+
+/// Is this click the second half of a double-click?
+///
+/// Windows reports a double-click on the icon as two clicks. The first would open the
+/// window and the second would close it again, so the second one must not count.
+pub fn is_double(last: Option<Instant>, now: Instant, limit: Duration) -> bool {
+    last.is_some_and(|last| now.duration_since(last) < limit)
 }
 
 fn make_icon(light: Level, paused: bool) -> Result<HICON> {
@@ -209,11 +236,20 @@ mod tests {
         // Pack two numbers into one, the way Windows does.
         let pack = |low: i16, high: i16| (low as u16 as usize) | (high as u16 as usize) << 16;
         let click = LPARAM(pack(NIN_SELECT as i16, 1) as isize);
-        assert_eq!(decode(WPARAM(0), click), Some(TrayEvent::Open));
+        assert_eq!(decode(WPARAM(0), click), Some(TrayEvent::Click));
         let menu = LPARAM(pack(WM_CONTEXTMENU as i16, 1) as isize);
         let spot = WPARAM(pack(-300, 1040));
         let expected = TrayEvent::Menu { x: -300, y: 1040 };
         assert_eq!(decode(spot, menu), Some(expected));
         assert_eq!(decode(WPARAM(0), LPARAM(0x200)), None); // just a mouse move
+    }
+
+    #[test]
+    fn a_double_click_counts_once() {
+        let limit = Duration::from_millis(500);
+        let first = Instant::now();
+        assert!(!is_double(None, first, limit));
+        assert!(is_double(Some(first), first + limit / 2, limit));
+        assert!(!is_double(Some(first), first + limit, limit));
     }
 }

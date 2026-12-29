@@ -32,6 +32,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The hidden window's class. A second copy of KeyLight uses it to find the first.
@@ -62,6 +63,8 @@ struct App {
     light: Cell<Level>,
     contact: Cell<Contact>,
     last_sent: Cell<Option<Instant>>,
+    /// When you last clicked the tray icon.
+    last_click: Cell<Option<Instant>>,
 }
 
 // Windows calls `window_procedure` directly and we can't add our own arguments
@@ -124,6 +127,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         light: Cell::new(Level::Off),
         contact: Cell::new(Contact::Fine),
         last_sent: Cell::new(None),
+        last_click: Cell::new(None),
     };
     APP.with(|place| {
         let _ = place.set(app);
@@ -267,7 +271,7 @@ extern "system" fn window_procedure(
         // message loop.
         WM_DESTROY => {
             with_app(|app| app.tray.remove());
-            settings_window::close();
+            settings_window::close_now();
             unsafe { PostQuitMessage(0) }
         }
         _ => with_app(|app| {
@@ -370,12 +374,29 @@ impl App {
 
     fn on_tray(&self, wparam: WPARAM, lparam: LPARAM) {
         match tray::decode(wparam, lparam) {
-            Some(TrayEvent::Open) => self.open_settings(),
+            Some(TrayEvent::Click) => self.on_tray_click(),
             Some(TrayEvent::Menu { x, y }) => {
                 let on_choice = Rc::new(|choice| with_app(|app| app.on_choice(choice)));
                 let _ = tray_menu::open(x, y, self.model(), on_choice);
             }
             None => {}
+        }
+    }
+
+    /// A click on the tray icon shows the settings window, or puts it away again if you
+    /// can already see it.
+    fn on_tray_click(&self) {
+        let now = Instant::now();
+        // How fast a double-click has to be is a setting in Windows.
+        let limit = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        if tray::is_double(self.last_click.get(), now, limit) {
+            return;
+        }
+        self.last_click.set(Some(now));
+        if settings_window::is_in_sight() {
+            settings_window::close();
+        } else {
+            self.open_settings();
         }
     }
 
@@ -409,7 +430,7 @@ impl App {
     fn open_settings(&self) {
         // The window calls this closure when you change something.
         let on_action = Rc::new(|action| with_app(|app| app.on_action(action)));
-        let _ = settings_window::open(self.model(), on_action);
+        let _ = settings_window::open(self.model(), self.tray.place(), on_action);
     }
 
     /// You did something in the settings window.

@@ -5,7 +5,7 @@
 
 use crate::theme::{Colour, Theme};
 use std::mem::size_of;
-use windows::core::{Interface, Result};
+use windows::core::{Interface, Result, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
@@ -163,6 +164,13 @@ pub fn style_frame(window: HWND) {
         ..Default::default()
     };
     let _ = unsafe { DwmExtendFrameIntoClientArea(window, &margins) };
+}
+
+/// Windows has its own little animation for windows that open, close or are minimised.
+/// This switches it off while we do ours, so that you don't see both at once.
+pub fn let_windows_animate(window: HWND, yes: bool) {
+    let off = BOOL::from(!yes);
+    let _ = set_attribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &off);
 }
 
 /// Colours the thin line around the window.

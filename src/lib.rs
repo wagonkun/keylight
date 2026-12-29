@@ -10,6 +10,7 @@
 pub mod admin_typing;
 pub mod canvas;
 pub mod dialog;
+pub mod flight;
 pub mod input;
 pub mod install;
 pub mod light;

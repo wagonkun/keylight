@@ -5,8 +5,10 @@
 //! calls a function it was given (`on_action`), and ui.rs does the rest.
 
 use crate::canvas::{
-    colour_edge, key_counts, position, style_frame, tidy_memory, to_dips, Canvas, Painted,
+    colour_edge, key_counts, let_windows_animate, position, style_frame, tidy_memory, to_dips,
+    Canvas, Painted,
 };
+use crate::flight::{Flight, Stage};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
@@ -16,7 +18,7 @@ use std::mem::size_of;
 use std::rc::Rc;
 use std::time::Instant;
 use windows::core::{w, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, ValidateRect, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
@@ -35,8 +37,10 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(
 /// far from a corner that still counts as the corner.
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 16.0;
-/// Our name for the timer that drives the animations.
+/// Our names for the timers that drive the animations: one for what is in the window,
+/// one for the window itself.
 const ANIMATION: usize = 1;
+const FLIGHT: usize = 2;
 
 /// What you did in the window.
 #[derive(Clone, Copy)]
@@ -63,6 +67,10 @@ struct SettingsWindow {
     last_step: Option<Instant>,
     /// Is an edge being dragged?
     resizing: bool,
+    /// The way from or to the tray icon, and when we last moved. `None` = at home.
+    flight: Option<(Flight, Instant)>,
+    /// Where the tray icon is.
+    icon: POINT,
     /// `Rc` lets several places share one value, by counting who still uses it.
     /// (Python does this for every value; in C++ it is `shared_ptr`.)
     on_action: Rc<dyn Fn(Action)>,
@@ -85,8 +93,17 @@ fn with_open<R>(job: impl FnOnce(&mut SettingsWindow) -> R) -> Option<R> {
 }
 
 /// Opens the window, or brings it to the front if it is open already.
-pub fn open(model: Model, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
-    if let Some(window) = with_open(|open| open.window) {
+///
+/// `icon` is where it comes from: the middle of the tray icon. `None` = we don't know.
+pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
+    let already_open = with_open(|open| {
+        // If it is just flying away, call it back.
+        if let Some((flight, _)) = &mut open.flight {
+            flight.turn(false);
+        }
+        open.window
+    });
+    if let Some(window) = already_open {
         unsafe {
             let _ = ShowWindow(window, SW_RESTORE);
             let _ = SetForegroundWindow(window);
@@ -116,7 +133,8 @@ pub fn open(model: Model, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
         let percent = model.settings.window_percent;
         let (width, height) = window_size(GetDpiForSystem(), percent);
         let window = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            // LAYERED means that Windows can make the whole window see-through.
+            WS_EX_LAYERED,
             class_name,
             w!("KeyLight"),
             STYLE,
@@ -148,12 +166,22 @@ pub fn open(model: Model, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
             held: Held::NONE,
             last_step: None,
             resizing: false,
+            flight: None,
+            // The clock and the icons are usually in the bottom right corner.
+            icon: icon.unwrap_or(POINT {
+                x: screen.right,
+                y: screen.bottom,
+            }),
             on_action,
             fonts,
             canvas,
         };
         colour_edge(window, model.night);
         OPEN.with(|open| *open.borrow_mut() = Some(state));
+        // A layered window stays invisible until we say how solid it is.
+        if with_open(|open| open.take_off(false)) != Some(true) {
+            set_alpha(window, 255);
+        }
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
         Ok(window)
@@ -165,8 +193,41 @@ pub fn window() -> Option<HWND> {
     with_open(|open| open.window)
 }
 
-/// Closes the window, if it is open.
+/// Can you see the window? Not if it is closed, minimised or behind another window.
+///
+/// Asking "is it in front?" doesn't work for a click on the tray icon, because that
+/// click has just put the taskbar in front. So look at the screen instead: which window
+/// is at the spot where the middle of ours should be?
+pub fn is_in_sight() -> bool {
+    let staying = with_open(|open| {
+        let leaving = open.flight.is_some_and(|(flight, _)| flight.is_leaving());
+        (!leaving).then_some(open.window)
+    });
+    let Some(window) = staying.flatten() else {
+        return false;
+    };
+    let mut place = RECT::default();
+    unsafe {
+        if IsIconic(window).as_bool() || GetWindowRect(window, &mut place).is_err() {
+            return false; // "iconic" is Windows' old word for minimised
+        }
+        let middle = POINT {
+            x: (place.left + place.right) / 2,
+            y: (place.top + place.bottom) / 2,
+        };
+        WindowFromPoint(middle) == window
+    }
+}
+
+/// Sends the window back to the tray icon, if it is open. It closes when it gets there.
 pub fn close() {
+    if with_open(|open| open.take_off(true)) == Some(false) {
+        close_now();
+    }
+}
+
+/// Closes the window at once, for when KeyLight itself is ending.
+pub fn close_now() {
     if let Some(window) = window() {
         let _ = unsafe { DestroyWindow(window) };
     }
@@ -207,6 +268,11 @@ pub fn windows_uses_dark_mode() -> bool {
         )
     };
     result.is_ok() && light == 0
+}
+
+/// Makes the whole window see-through: 0 = invisible, 255 = solid.
+fn set_alpha(window: HWND, alpha: u8) {
+    let _ = unsafe { SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA) };
 }
 
 /// Has animation been switched off in Windows' accessibility settings?
@@ -340,6 +406,71 @@ impl SettingsWindow {
             let _ = unsafe { KillTimer(Some(self.window), ANIMATION) };
         }
         self.redraw();
+    }
+
+    /// Starts the flight from the tray icon, or back to it. Returns false if there is
+    /// nothing to see, because you don't want animations or the window is minimised.
+    fn take_off(&mut self, leaving: bool) -> bool {
+        if let Some((flight, _)) = &mut self.flight {
+            flight.turn(leaving);
+            return true;
+        }
+        let mut place = RECT::default();
+        unsafe {
+            if animations_are_off()
+                || IsIconic(self.window).as_bool()
+                || GetWindowRect(self.window, &mut place).is_err()
+            {
+                return false;
+            }
+            let home = POINT {
+                x: place.left,
+                y: place.top,
+            };
+            let middle = POINT {
+                x: (place.left + place.right) / 2,
+                y: (place.top + place.bottom) / 2,
+            };
+            let flight = Flight::new(home, middle, self.icon, leaving);
+            self.flight = Some((flight, Instant::now()));
+            let_windows_animate(self.window, false);
+            self.follow(&flight);
+            SetTimer(Some(self.window), FLIGHT, 15, None);
+        }
+        true
+    }
+
+    /// The next step of the flight. Returns true if the window has to close now.
+    fn fly(&mut self) -> bool {
+        let Some((mut flight, last)) = self.flight else {
+            return false;
+        };
+        let now = Instant::now();
+        let stage = flight.step((now - last).as_secs_f32());
+        self.follow(&flight);
+        self.flight = Some((flight, now));
+        if stage == Stage::Arrived {
+            self.land();
+        }
+        stage == Stage::Gone
+    }
+
+    /// Puts the window where the flight says it should be.
+    fn follow(&self, flight: &Flight) {
+        let moment = flight.moment();
+        let (x, y) = (moment.place.x, moment.place.y);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(self.window, None, x, y, 0, 0, flags) };
+        set_alpha(self.window, moment.alpha);
+    }
+
+    /// Ends the flight. The window stays where it is.
+    fn land(&mut self) {
+        if self.flight.take().is_some() {
+            let _ = unsafe { KillTimer(Some(self.window), FLIGHT) };
+            set_alpha(self.window, 255);
+            let_windows_animate(self.window, true);
+        }
     }
 
     /// Asks Windows to send us WM_PAINT soon.
@@ -608,6 +739,25 @@ extern "system" fn window_procedure(
             with_open(|open| open.animate());
             done
         }
+        WM_TIMER if wparam.0 == FLIGHT => {
+            // First finish with the window's data, and only then destroy the window.
+            if with_open(|open| open.fly()) == Some(true) {
+                close_now();
+            }
+            done
+        }
+        // The close button, Esc, Alt+F4 or "Close window" in the taskbar. Without this,
+        // Windows would destroy the window at once.
+        WM_CLOSE => {
+            close();
+            done
+        }
+        // You grabbed or minimised the window while it was still arriving. Then it is
+        // yours, so stop moving it.
+        WM_ENTERSIZEMOVE => {
+            with_open(|open| open.land());
+            done
+        }
         WM_MOUSEMOVE => {
             let (x, y) = dips(window, position(lparam));
             tell_app(with_open(|open| open.mouse_moved(x, y)));
@@ -731,7 +881,12 @@ extern "system" fn window_procedure(
         // to the bottom of the screen, and ours has to keep its shape.
         WM_NCLBUTTONDBLCLK => done,
         WM_SIZE => {
-            with_open(|open| open.redraw());
+            with_open(|open| {
+                if wparam.0 as u32 == SIZE_MINIMIZED {
+                    open.land();
+                }
+                open.redraw();
+            });
             done
         }
         WM_EXITSIZEMOVE => {

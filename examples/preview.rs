@@ -97,7 +97,7 @@ fn main() -> windows::core::Result<()> {
         let window = if asked_for("menu") {
             tray_menu::open(700, 700, model, Rc::new(|_| {}))?
         } else {
-            settings_window::open(model, Rc::new(on_action))?
+            settings_window::open(model, None, Rc::new(on_action))?
         };
         let mut message = MSG::default();
         while IsWindow(Some(window)).as_bool() && GetMessageW(&mut message, None, 0, 0).0 > 0 {
