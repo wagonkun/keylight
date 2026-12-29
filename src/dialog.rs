@@ -7,7 +7,7 @@
 //! It is MODAL: the function `ask` only returns once you have answered, like
 //! Python's `input()`.
 
-use crate::canvas::{colour_edge, position, style_frame, to_dips, Canvas, Painted};
+use crate::canvas::{colour_edge, key_counts, position, style_frame, to_dips, Canvas, Painted};
 use crate::settings::Settings;
 use crate::settings_window::{windows_uses_dark_mode, work_area};
 use crate::view::{area, Fonts, Look, Pen};
@@ -441,8 +441,14 @@ extern "system" fn window_procedure(
         }
         WM_KEYDOWN => {
             let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
-            with_open(|open| open.key_pressed(VIRTUAL_KEY(wparam.0 as u16), shift));
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            if key_counts(key, lparam) {
+                with_open(|open| open.key_pressed(key, shift));
+            }
         }
+        // Pressing Alt alone would open a menu we don't have, and the next Enter would
+        // go to that menu instead of to us. The settings window does the same.
+        WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU && lparam.0 == 0 => {}
         // You can drag the window by its top, except by the close button.
         WM_NCHITTEST => {
             let mut spot = position(lparam);

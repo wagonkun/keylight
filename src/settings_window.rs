@@ -4,7 +4,7 @@
 //! This file doesn't know about the keyboard light. When you change something it
 //! calls a function it was given (`on_action`), and ui.rs does the rest.
 
-use crate::canvas::{colour_edge, position, style_frame, to_dips, Canvas, Painted};
+use crate::canvas::{colour_edge, key_counts, position, style_frame, to_dips, Canvas, Painted};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
@@ -448,7 +448,7 @@ impl SettingsWindow {
         }
     }
 
-    /// Another window is in front now, so we won't hear about keys coming up.
+    /// From now on we won't hear about keys coming up, so don't leave them lit.
     fn forget_keys(&mut self) {
         self.held = Held::NONE;
         self.refresh();
@@ -644,7 +644,11 @@ extern "system" fn window_procedure(
             let key = VIRTUAL_KEY(wparam.0 as u16);
             tell_app(with_open(|open| {
                 open.key_went_down(scan_code(lparam.0));
-                open.key_pressed(key, shift)
+                // `then` runs the closure only if the condition is true. It gives an
+                // Option of an Option here, and `flatten` makes that a single one.
+                key_counts(key, lparam)
+                    .then(|| open.key_pressed(key, shift))
+                    .flatten()
             }));
             done
         }
@@ -665,7 +669,9 @@ extern "system" fn window_procedure(
         // Pressing Alt alone would open a menu, and we don't have one. Windows would
         // wait for you to choose from it, and the next key would be lost.
         WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU && lparam.0 == 0 => done,
-        WM_KILLFOCUS => {
+        // We won't hear about keys coming up while another window is in front, and
+        // neither while Windows shows the window menu (Alt+Space).
+        WM_KILLFOCUS | WM_ENTERMENULOOP | WM_EXITMENULOOP => {
             with_open(|open| open.forget_keys());
             done
         }

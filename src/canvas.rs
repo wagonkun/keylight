@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 /// Something to draw on, using Direct2D.
@@ -174,6 +175,18 @@ pub fn position(lparam: LPARAM) -> POINT {
     }
 }
 
+/// Whether a `WM_KEYDOWN` message should do something.
+///
+/// While you hold a key, Windows sends the same message again and again. That is
+/// handy for an arrow key that moves a slider. But a switch would flip back and forth,
+/// and an Enter you are still holding would answer a window that has just opened. So
+/// the keys that press something count only once.
+pub fn key_counts(key: VIRTUAL_KEY, lparam: LPARAM) -> bool {
+    // One bit of `lparam`, number 30, says that the key was already down.
+    let repeated = lparam.0 >> 30 & 1 != 0;
+    !(repeated && matches!(key, VK_SPACE | VK_RETURN | VK_ESCAPE))
+}
+
 /// The size of the window in real pixels.
 fn client_size(window: HWND) -> D2D_SIZE_U {
     let mut rect = RECT::default();
@@ -193,4 +206,24 @@ fn scale(window: HWND, design_width: f32) -> f32 {
 pub fn to_dips(window: HWND, design_width: f32, spot: POINT) -> (f32, f32) {
     let scale = scale(window, design_width);
     (spot.x as f32 / scale, spot.y as f32 / scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RIGHT, VK_TAB};
+
+    #[test]
+    fn holding_a_key_presses_a_button_only_once() {
+        let first = LPARAM(0x0039_0001);
+        let repeated = LPARAM(0x4039_0001); // the same, with bit 30 set
+        for key in [VK_SPACE, VK_RETURN, VK_ESCAPE] {
+            assert!(key_counts(key, first));
+            assert!(!key_counts(key, repeated));
+        }
+        // Holding these is useful: they move along.
+        for key in [VK_RIGHT, VK_TAB] {
+            assert!(key_counts(key, first) && key_counts(key, repeated));
+        }
+    }
 }

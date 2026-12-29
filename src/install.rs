@@ -144,7 +144,7 @@ fn try_install(choices: Choices) -> Result<()> {
         if let Err(error) = copy_to(&program) {
             // Nothing has changed, so start the old version again.
             if was_running && program.exists() {
-                let _ = Command::new(&program).arg("--background").spawn();
+                let _ = start_normally(&program, &[startup::BACKGROUND]);
             }
             return Err(error);
         }
@@ -163,19 +163,34 @@ fn try_install(choices: Choices) -> Result<()> {
         show("One part didn't work", &error);
     }
 
-    start_normally(&program)
+    start_normally(&program, &[])
 }
 
-/// Starts the installed program with normal rights.
-fn start_normally(program: &Path) -> Result<()> {
+/// Moves this program out of the folder it was started from.
+///
+/// Every running program has a CURRENT FOLDER, where it looks for files without a full
+/// path. Windows won't delete or rename a folder while it is someone's current folder,
+/// and a program passes its own on to the programs it starts. So without this, KeyLight
+/// would keep the folder or USB stick you installed it from "in use". The Windows
+/// folder never goes away, so nobody minds us being there.
+pub fn leave_the_folder() {
+    if let Ok(windows) = folder(&FOLDERID_Windows) {
+        let _ = std::env::set_current_dir(windows);
+    }
+}
+
+/// Starts the installed program with normal rights. `words` are for its command line,
+/// like `--background`.
+fn start_normally(program: &Path, words: &[&str]) -> Result<()> {
     if we_are_admin() {
         // You used "Run as administrator" for the installer. A program we start
         // would get those rights too. Explorer (your desktop) has normal rights,
-        // so ask it to start KeyLight for us.
+        // so ask it to start KeyLight for us. It can't pass on our words, so then the
+        // settings window opens as well. That is better than having too many rights.
         let explorer = folder(&FOLDERID_Windows)?.join("explorer.exe");
         Command::new(explorer).arg(program).spawn()?;
     } else {
-        Command::new(program).spawn()?;
+        Command::new(program).args(words).spawn()?;
     }
     Ok(())
 }
@@ -210,7 +225,7 @@ fn copy_to(program: &Path) -> Result<()> {
     // Copy under another name first, so a copy that fails halfway through can't
     // damage a version that works.
     let draft = program.with_extension("new");
-    fs::copy(std::env::current_exe()?, &draft)?;
+    copy_contents(&std::env::current_exe()?, &draft)?;
     if patiently(|| fs::rename(&draft, program)).is_err() {
         // The old version is still in use, so move it out of the way.
         let old = move_away(program)?;
@@ -221,6 +236,18 @@ fn copy_to(program: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Copies what is in a file, and nothing else.
+///
+/// Windows sticks an invisible note on a file from the internet, the "mark of the web",
+/// and may ask "are you sure?" when you open it. You have already answered that for the
+/// installer. `fs::copy` would copy the note as well, and then Windows might ask again
+/// each time KeyLight starts by itself.
+fn copy_contents(from: &Path, to: &Path) -> std::io::Result<()> {
+    // Writing into an old file could leave an old note on it, so start with a new one.
+    remove_if_there(to)?;
+    fs::write(to, fs::read(from)?)
 }
 
 /// Tries something for up to a second. A virus scanner often opens a new program
@@ -495,6 +522,25 @@ mod tests {
         remove_if_there(&shortcut).unwrap(); // a second time is fine too
         remove_program(&program).unwrap();
         assert!(!place.exists());
+    }
+
+    #[test]
+    fn the_mark_of_the_web_is_not_copied() {
+        let place = std::env::temp_dir().join(format!("keylight-mark-{}", std::process::id()));
+        fs::create_dir_all(&place).unwrap();
+        let (from, to) = (place.join("downloaded.exe"), place.join("keylight.new"));
+        // The mark is a second, hidden part of the same file, with a name after a colon.
+        let mark = |file: &Path| PathBuf::from(format!("{}:Zone.Identifier", file.display()));
+        for file in [&from, &to] {
+            fs::write(file, "old").unwrap();
+            fs::write(mark(file), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        }
+        fs::write(&from, "not really a program").unwrap();
+        assert!(fs::read(mark(&from)).is_ok());
+        copy_contents(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"not really a program");
+        assert!(fs::read(mark(&to)).is_err());
+        fs::remove_dir_all(&place).unwrap();
     }
 
     #[test]

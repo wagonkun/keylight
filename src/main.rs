@@ -31,6 +31,7 @@ fn main() {
 }
 
 fn start() -> Result<()> {
+    install::leave_the_folder();
     // Words after the program's name, as in `keylight.exe --background`.
     let asked_for = |wanted: &str| std::env::args().any(|word| word == wanted);
     if asked_for(UNINSTALL) {
