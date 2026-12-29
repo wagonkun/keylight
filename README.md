@@ -9,7 +9,8 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 - **Follows your typing.** The light goes off a few seconds after your last key press. You choose how long, and how bright.
 - **Fn+Space still works.** Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
 - **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse.
-- **Small and quiet.** One file of about 0.6 MB, no administrator rights, and almost no processor time.
+- **Lives in the tray.** Click its icon to show the settings window, and click again to put it away. Right-click for Pause and Exit.
+- **Small and quiet.** One file of about 0.6 MB, about 1 MB of memory while only the tray icon shows, no administrator rights, and almost no processor time.
 
 ## Supported laptops
 

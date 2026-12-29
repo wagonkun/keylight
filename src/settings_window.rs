@@ -37,6 +37,8 @@ const STYLE: WINDOW_STYLE = WINDOW_STYLE(
 /// far from a corner that still counts as the corner.
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 16.0;
+/// How far the window stays from the taskbar and the edge of the screen, in DIPs.
+const GAP: f32 = 12.0;
 /// Our names for the timers that drive the animations: one for what is in the window,
 /// one for the window itself.
 const ANIMATION: usize = 1;
@@ -132,14 +134,20 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
 
         let percent = model.settings.window_percent;
         let (width, height) = window_size(GetDpiForSystem(), percent);
+        // The clock and the icons are usually in the bottom right corner.
+        let icon = icon.unwrap_or(POINT {
+            x: GetSystemMetrics(SM_CXSCREEN),
+            y: GetSystemMetrics(SM_CYSCREEN),
+        });
         let window = CreateWindowExW(
             // LAYERED means that Windows can make the whole window see-through.
             WS_EX_LAYERED,
             class_name,
             w!("KeyLight"),
             STYLE,
-            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
-            (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            // Around the icon for now, so that it is on the same screen.
+            icon.x - width / 2,
+            icon.y - height / 2,
             width,
             height,
             None,
@@ -148,13 +156,14 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
             None,
         )?;
         // Only now do we know which screen the window is on, so correct the size
-        // for its scaling, and put the window in the middle.
+        // for its scaling, and put the window next to the tray icon.
         let (width, _) = window_size(GetDpiForWindow(window), percent);
         let screen = work_area(window);
         let width = width.min(widest(screen));
         let height = height_for(width);
-        let x = (screen.left + screen.right - width) / 2;
-        let y = (screen.top + screen.bottom - height) / 2;
+        let gap = (GAP * GetDpiForWindow(window) as f32 / 96.0) as i32;
+        let x = near(icon.x, width, screen.left, screen.right, gap);
+        let y = near(icon.y, height, screen.top, screen.bottom, gap);
         let _ = SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER);
         style_frame(window);
         let state = SettingsWindow {
@@ -167,11 +176,7 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
             last_step: None,
             resizing: false,
             flight: None,
-            // The clock and the icons are usually in the bottom right corner.
-            icon: icon.unwrap_or(POINT {
-                x: screen.right,
-                y: screen.bottom,
-            }),
+            icon,
             on_action,
             fonts,
             canvas,
@@ -318,6 +323,19 @@ pub fn work_area(window: HWND) -> RECT {
         }
     }
     info.rcWork
+}
+
+/// Where the window should start, to be as close to the tray icon as possible and still
+/// fit on the screen. This works for one direction, so we use it twice: once from left
+/// to right and once from top to bottom.
+///
+/// The taskbar isn't part of the space we get. So with the usual taskbar, the window ends
+/// up right above it. With a taskbar on the left, it ends up to the right of it.
+fn near(icon: i32, size: i32, start: i32, end: i32, gap: i32) -> i32 {
+    // A window that nearly fills the screen leaves less room for the gaps.
+    let gap = gap.min((end - start - size) / 2).max(0);
+    // Around the icon would be ideal. `min` and `max` push it back onto the screen.
+    (icon - size / 2).min(end - size - gap).max(start + gap)
 }
 
 /// The widest the window can be and still fit in this part of the screen.
@@ -946,6 +964,20 @@ mod tests {
         let new = keep_shape(start, WMSZ_TOPLEFT, 300, 500);
         assert_eq!((new.right, new.bottom), (700, 200));
         assert_eq!(new.right - new.left, 500); // no wider than allowed
+    }
+
+    #[test]
+    fn the_window_opens_next_to_the_tray_icon() {
+        // A screen of 1920 x 1080 with a taskbar of 60 at the bottom.
+        let across = |icon| near(icon, 500, 0, 1920, 12);
+        assert_eq!(across(1700), 1920 - 500 - 12); // near the corner
+        assert_eq!(across(1200), 950); // room enough: exactly around the icon
+        assert_eq!(near(1050, 700, 0, 1020, 12), 1020 - 700 - 12); // above the taskbar
+                                                                   // A taskbar at the top, or a second screen to the left.
+        assert_eq!(near(30, 700, 60, 1080, 12), 60 + 12);
+        assert_eq!(near(-100, 500, -1920, 0, 12), -500 - 12);
+        // A window as tall as the screen still fits exactly.
+        assert_eq!(near(1050, 1020, 0, 1020, 12), 0);
     }
 
     #[test]
