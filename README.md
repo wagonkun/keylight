@@ -23,6 +23,14 @@ Windows has no general way to control a keyboard light, so every brand needs its
 
 On an unsupported laptop, KeyLight says so and leaves the light alone.
 
+## Download
+
+Get `keylight.exe` from the [latest release](https://github.com/wagonkun/keylight/releases/latest) and open it. Choose **Install**, or **Just run it** to try it first.
+
+Windows may say "Windows protected your PC", because the file isn't digitally signed. Choose **More info**, then **Run anyway**.
+
+KeyLight installs for your account only. To remove it, go to Settings > Apps > Installed apps.
+
 ## Privacy
 
 KeyLight notices *that* you type, not *what* you type. The keys that light up in its own window are only seen while that window is in front. Nothing about your keys is saved or sent anywhere, and KeyLight never uses the internet.
@@ -36,7 +44,7 @@ cargo test
 cargo run --release
 ```
 
-`keylight.exe` is its own installer. Open it and choose **Install**, or **Just run it** to try it first. It installs for your account only, and you can remove it in Settings > Apps > Installed apps.
+`keylight.exe` is its own installer, so the file you build is the same kind of file as the download.
 
 To try the window without touching the real light:
 
