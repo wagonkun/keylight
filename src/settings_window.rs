@@ -4,7 +4,9 @@
 //! This file doesn't know about the keyboard light. When you change something it
 //! calls a function it was given (`on_action`), and ui.rs does the rest.
 
-use crate::canvas::{colour_edge, key_counts, position, style_frame, to_dips, Canvas, Painted};
+use crate::canvas::{
+    colour_edge, key_counts, position, style_frame, tidy_memory, to_dips, Canvas, Painted,
+};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
@@ -729,10 +731,7 @@ extern "system" fn window_procedure(
         // to the bottom of the screen, and ours has to keep its shape.
         WM_NCLBUTTONDBLCLK => done,
         WM_SIZE => {
-            with_open(|open| {
-                open.canvas.resize(window);
-                open.redraw();
-            });
+            with_open(|open| open.redraw());
             done
         }
         WM_EXITSIZEMOVE => {
@@ -748,6 +747,7 @@ extern "system" fn window_procedure(
             // borrowed any more.
             let state = OPEN.with(|open| open.try_borrow_mut().ok().and_then(|mut o| o.take()));
             drop(state);
+            tidy_memory();
             done
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },

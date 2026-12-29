@@ -4,7 +4,7 @@
 //! settings window. So this is a small window of our own that closes itself as
 //! soon as you click somewhere else. What it looks like is decided in view.rs.
 
-use crate::canvas::{colour_edge, position, style_frame, to_dips, Canvas, Painted};
+use crate::canvas::{colour_edge, position, style_frame, tidy_memory, to_dips, Canvas, Painted};
 use crate::view::{self, Choice, Fonts, Model, CHOICES};
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -231,6 +231,7 @@ extern "system" fn window_procedure(
             // Take the menu out first and drop it when nothing is borrowed any more.
             let menu = OPEN.with(|open| open.try_borrow_mut().ok().and_then(|mut m| m.take()));
             drop(menu);
+            tidy_memory();
         }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }

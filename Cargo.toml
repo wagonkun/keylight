@@ -4,7 +4,7 @@
 
 [package]
 name = "keylight"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 # The "edition" is which set of Rust language rules to use. 2021 is a stable, common choice.
 edition = "2021"
@@ -39,6 +39,7 @@ features = [
     "Win32_System_IO",      # talking to the keyboard light's driver
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",  # giving memory back to Windows
     "Win32_System_Power",   # tells us when the screen turns on
     "Win32_System_Registry", # Windows' settings, such as dark mode
     "Win32_System_RemoteDesktop", # is another user logged in as well?

@@ -467,12 +467,7 @@ extern "system" fn window_procedure(
             let _ = unsafe { SetWindowPos(window, None, r.left, r.top, width, height, flags) };
         }
         WM_SIZE => {
-            with_open(|open| {
-                if let Some(canvas) = &mut open.canvas {
-                    canvas.resize(window);
-                }
-                open.redraw();
-            });
+            with_open(|open| open.redraw());
         }
         // Alt+F4 means "no answer". `ask` closes the window.
         WM_CLOSE => {
