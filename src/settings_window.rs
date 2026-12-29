@@ -157,27 +157,13 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
             None,
         )?;
         // Only now do we know which screen the window is on, so correct the size
-        // for its scaling, and put the window in the corner by the tray.
+        // for its scaling, and put the window right above the tray icon.
         let (width, _) = window_size(GetDpiForWindow(window), percent);
         let screen = work_area(window);
         let width = width.min(widest(screen));
         let height = height_for(width);
         let gap = (GAP * GetDpiForWindow(window) as f32 / 96.0) as i32;
-        let (mut top, mut bottom) = (screen.top, screen.bottom);
-        // Windows keeps icons it hides in a little pop-up above the taskbar. If you just
-        // used that, stay clear of it. Its rectangle has an invisible edge about as wide
-        // as our gap, so we don't need another gap there.
-        if let Some(popup) = tray::popup() {
-            if is_far_side(icon.y, screen.top, screen.bottom) {
-                bottom = bottom.min(popup.top + gap);
-            } else {
-                top = top.max(popup.bottom - gap);
-            }
-        }
-        let far = is_far_side(icon.x, screen.left, screen.right);
-        let x = against_the_side(far, width, screen.left, screen.right, gap);
-        let far = is_far_side(icon.y, screen.top, screen.bottom);
-        let y = against_the_side(far, height, top, bottom, gap);
+        let (x, y) = place_for((width, height), icon, tray::popup(), screen, gap);
         let _ = SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER);
         style_frame(window);
         let state = SettingsWindow {
@@ -339,20 +325,52 @@ pub fn work_area(window: HWND) -> RECT {
     info.rcWork
 }
 
-/// Is the tray on the far side, meaning right or bottom? This works for one direction, so
-/// we use it twice: once from left to right and once from top to bottom.
-fn is_far_side(icon: i32, start: i32, end: i32) -> bool {
-    icon > (start + end) / 2
+/// Where the window should open: its top left corner.
+///
+/// It goes right above the tray icon, with the middle of the window above the middle of
+/// the icon. But Windows keeps icons it hides in a little pop-up, which opens above the
+/// taskbar. If our icon is in there, the window goes above the middle of the whole
+/// pop-up, so that the two line up.
+fn place_for(
+    (width, height): (i32, i32),
+    icon: POINT,
+    popup: Option<RECT>,
+    screen: RECT,
+    gap: i32,
+) -> (i32, i32) {
+    let mut middle = icon.x;
+    let (mut top, mut bottom) = (screen.top, screen.bottom);
+    if let Some(popup) = popup {
+        let across = popup.left..popup.right;
+        let down = popup.top..popup.bottom;
+        if across.contains(&icon.x) && down.contains(&icon.y) {
+            middle = (popup.left + popup.right) / 2;
+        }
+        // Stay clear of the pop-up. Its rectangle has an invisible edge about as wide as
+        // our gap, so we don't need another gap there.
+        if popup.top > (screen.top + screen.bottom) / 2 {
+            bottom = bottom.min(popup.top + gap);
+        } else {
+            top = top.max(popup.bottom - gap);
+        }
+    }
+    (
+        near(middle, width, screen.left, screen.right, gap),
+        near(icon.y, height, top, bottom, gap),
+    )
 }
 
-/// Where a window of this size starts if it sits against one side of the space between
-/// `start` and `end`. If it doesn't fit together with the gap, the gap gives way.
-fn against_the_side(far: bool, size: i32, start: i32, end: i32, gap: i32) -> i32 {
-    if far {
-        (end - size - gap).max(start)
-    } else {
-        (start + gap).min(end - size)
-    }
+/// Where something of this size starts if its middle should be as close to `middle` as
+/// possible, without leaving the space between `start` and `end`. This works for one
+/// direction, so we use it twice: once from left to right and once from top to bottom.
+///
+/// The taskbar isn't part of that space. So with the usual taskbar, the window ends up
+/// right above it. With a taskbar on the left, it ends up to the right of it.
+fn near(middle: i32, size: i32, start: i32, end: i32, gap: i32) -> i32 {
+    // A window that nearly fills the space leaves less room for the gaps.
+    let gap = gap.min((end - start - size) / 2).max(0);
+    // Around the middle would be ideal. `min` and `max` push it back into the space.
+    (middle - size / 2).min(end - size - gap).max(start + gap)
 }
 
 /// The widest the window can be and still fit in this part of the screen.
@@ -983,21 +1001,70 @@ mod tests {
         assert_eq!(new.right - new.left, 500); // no wider than allowed
     }
 
+    /// A rectangle in one line, to keep the tests short.
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Numbers measured on a real laptop: 1920 x 1080, with a taskbar of 60.
+    const SCREEN: (i32, i32, i32, i32) = (0, 0, 1920, 1020);
+    const POPUP: (i32, i32, i32, i32) = (1439, 927, 1732, 1020);
+
     #[test]
-    fn the_window_opens_in_the_corner_by_the_tray() {
-        // A screen of 1920 x 1020, without the taskbar at the bottom.
-        assert!(is_far_side(1505, 0, 1920) && is_far_side(1050, 0, 1020));
-        assert_eq!(against_the_side(true, 466, 0, 1920, 15), 1920 - 466 - 15);
-        assert_eq!(against_the_side(true, 673, 0, 1020, 15), 1020 - 673 - 15);
-        // The pop-up starts at 927: end exactly there, because it has its own edge.
-        assert_eq!(against_the_side(true, 673, 0, 927 + 15, 15), 927 - 673);
-        // A taskbar at the top, or a second screen to the left.
-        assert!(!is_far_side(30, 60, 1080));
-        assert_eq!(against_the_side(false, 700, 60, 1080, 12), 60 + 12);
-        assert_eq!(against_the_side(true, 500, -1920, 0, 12), -500 - 12);
+    fn the_window_lines_up_with_the_hidden_icons() {
+        let (l, t, r, b) = SCREEN;
+        let screen = rect(l, t, r, b);
+        let (l, t, r, b) = POPUP;
+        let popup = rect(l, t, r, b);
+        let arrow = POINT { x: 1585, y: 1050 };
+        // Every size you can choose that has room to spare on the right.
+        for width in 200..=640 {
+            let size = (width, 600);
+            // Wherever our icon is in the pop-up, as much of the window sticks out on
+            // the left as on the right (or one pixel more, for an odd width).
+            for x in [1440, 1485, 1585, 1731] {
+                let icon = POINT { x, y: 973 };
+                let (left, top) = place_for(size, icon, Some(popup), screen, 15);
+                let sticks_out = (popup.left - left, left + width - popup.right);
+                assert!((sticks_out.0 - sticks_out.1).abs() <= 1, "{sticks_out:?}");
+                assert_eq!(top + 600, popup.top);
+            }
+            // With the pop-up closed, Windows says our icon is at the arrow that opens
+            // it. The window then has to be in the same place from left to right.
+            let (left, top) = place_for(size, arrow, None, screen, 15);
+            assert_eq!(left, 1585 - width / 2);
+            assert_eq!(top + 600, 1020 - 15);
+        }
+    }
+
+    #[test]
+    fn the_window_stays_on_the_screen() {
+        let screen = rect(0, 0, 1920, 1020);
+        let place = |size, x, y| place_for(size, POINT { x, y }, None, screen, 15);
+        // An icon on the taskbar itself: right above it, or as close as it gets.
+        assert_eq!(place((466, 673), 1500, 1050), (1500 - 233, 1020 - 673 - 15));
+        assert_eq!(place((466, 673), 1900, 1050).0, 1920 - 466 - 15);
         // A window as tall as the screen still fits exactly.
-        assert_eq!(against_the_side(true, 1020, 0, 1020, 12), 0);
-        assert_eq!(against_the_side(false, 1020, 0, 1020, 12), 0);
+        assert_eq!(place((706, 1020), 1585, 1050), (1920 - 706 - 15, 0));
+        // It doesn't fit above the pop-up: then at least its top stays on the screen.
+        let popup = Some(rect(1439, 927, 1732, 1020));
+        let icon = POINT { x: 1485, y: 973 };
+        assert_eq!(place_for((706, 1020), icon, popup, screen, 15).1, 0);
+
+        // A taskbar at the top, with its pop-up below it.
+        let screen = rect(0, 60, 1920, 1080);
+        let popup = Some(rect(1439, 60, 1732, 153));
+        let icon = POINT { x: 1485, y: 107 };
+        let place = place_for((466, 673), icon, popup, screen, 15);
+        assert_eq!(place, (1585 - 233, 153));
+        // A taskbar on the left, and a second screen to the left of the main one.
+        assert_eq!(near(30, 500, 60, 1920, 12), 60 + 12);
+        assert_eq!(near(-100, 500, -1920, 0, 12), -500 - 12);
     }
 
     #[test]
