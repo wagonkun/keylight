@@ -2,7 +2,9 @@
 
 A small Windows app that turns your laptop's keyboard light on while you type and off when you stop.
 
-![KeyLight's settings window](docs/settings.png)
+<p align="center">
+  <img src="docs/settings.png" alt="KeyLight's settings window" width="320">
+</p>
 
 ## What it does
 
