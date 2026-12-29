@@ -4,15 +4,16 @@ use crate::logic::{Contact, Level, Mode};
 use std::cell::Cell;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW,
     NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, DestroyIcon, GetSystemMetrics, HICON, SM_CXSMICON, WM_APP, WM_CONTEXTMENU,
+    CreateIcon, DestroyIcon, FindWindowW, GetSystemMetrics, GetWindowRect, IsWindowVisible, HICON,
+    SM_CXSMICON, WM_APP, WM_CONTEXTMENU,
 };
 
 /// The message Windows sends us when you use the icon. Numbers from WM_APP
@@ -126,6 +127,25 @@ pub enum TrayEvent {
         x: i32,
         y: i32,
     },
+}
+
+/// Where Windows' pop-up with hidden icons is, if it is open.
+///
+/// There is no official way to ask, so we look for the window by the name of its class:
+/// first Windows 11's, then Windows 10's. If a later Windows uses another name, we just
+/// don't find it.
+pub fn popup() -> Option<RECT> {
+    let names = [
+        w!("TopLevelWindowForOverflowXamlIsland"),
+        w!("NotifyIconOverflowWindow"),
+    ];
+    names.into_iter().find_map(|name| unsafe {
+        let window = FindWindowW(name, None).ok()?;
+        let mut place = RECT::default();
+        // Windows doesn't destroy the pop-up when it closes, it only hides it.
+        let open = IsWindowVisible(window).as_bool();
+        (open && GetWindowRect(window, &mut place).is_ok()).then_some(place)
+    })
 }
 
 /// Works out what a WM_TRAY message means. `None` = nothing we care about.

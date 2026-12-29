@@ -12,6 +12,7 @@ use crate::flight::{Flight, Stage};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
+use crate::tray;
 use crate::view::{self, Control, Fonts, Look, Model, CONTROLS};
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -156,14 +157,27 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
             None,
         )?;
         // Only now do we know which screen the window is on, so correct the size
-        // for its scaling, and put the window next to the tray icon.
+        // for its scaling, and put the window in the corner by the tray.
         let (width, _) = window_size(GetDpiForWindow(window), percent);
         let screen = work_area(window);
         let width = width.min(widest(screen));
         let height = height_for(width);
         let gap = (GAP * GetDpiForWindow(window) as f32 / 96.0) as i32;
-        let x = near(icon.x, width, screen.left, screen.right, gap);
-        let y = near(icon.y, height, screen.top, screen.bottom, gap);
+        let (mut top, mut bottom) = (screen.top, screen.bottom);
+        // Windows keeps icons it hides in a little pop-up above the taskbar. If you just
+        // used that, stay clear of it. Its rectangle has an invisible edge about as wide
+        // as our gap, so we don't need another gap there.
+        if let Some(popup) = tray::popup() {
+            if is_far_side(icon.y, screen.top, screen.bottom) {
+                bottom = bottom.min(popup.top + gap);
+            } else {
+                top = top.max(popup.bottom - gap);
+            }
+        }
+        let far = is_far_side(icon.x, screen.left, screen.right);
+        let x = against_the_side(far, width, screen.left, screen.right, gap);
+        let far = is_far_side(icon.y, screen.top, screen.bottom);
+        let y = against_the_side(far, height, top, bottom, gap);
         let _ = SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER);
         style_frame(window);
         let state = SettingsWindow {
@@ -325,17 +339,20 @@ pub fn work_area(window: HWND) -> RECT {
     info.rcWork
 }
 
-/// Where the window should start, to be as close to the tray icon as possible and still
-/// fit on the screen. This works for one direction, so we use it twice: once from left
-/// to right and once from top to bottom.
-///
-/// The taskbar isn't part of the space we get. So with the usual taskbar, the window ends
-/// up right above it. With a taskbar on the left, it ends up to the right of it.
-fn near(icon: i32, size: i32, start: i32, end: i32, gap: i32) -> i32 {
-    // A window that nearly fills the screen leaves less room for the gaps.
-    let gap = gap.min((end - start - size) / 2).max(0);
-    // Around the icon would be ideal. `min` and `max` push it back onto the screen.
-    (icon - size / 2).min(end - size - gap).max(start + gap)
+/// Is the tray on the far side, meaning right or bottom? This works for one direction, so
+/// we use it twice: once from left to right and once from top to bottom.
+fn is_far_side(icon: i32, start: i32, end: i32) -> bool {
+    icon > (start + end) / 2
+}
+
+/// Where a window of this size starts if it sits against one side of the space between
+/// `start` and `end`. If it doesn't fit together with the gap, the gap gives way.
+fn against_the_side(far: bool, size: i32, start: i32, end: i32, gap: i32) -> i32 {
+    if far {
+        (end - size - gap).max(start)
+    } else {
+        (start + gap).min(end - size)
+    }
 }
 
 /// The widest the window can be and still fit in this part of the screen.
@@ -967,17 +984,20 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_next_to_the_tray_icon() {
-        // A screen of 1920 x 1080 with a taskbar of 60 at the bottom.
-        let across = |icon| near(icon, 500, 0, 1920, 12);
-        assert_eq!(across(1700), 1920 - 500 - 12); // near the corner
-        assert_eq!(across(1200), 950); // room enough: exactly around the icon
-        assert_eq!(near(1050, 700, 0, 1020, 12), 1020 - 700 - 12); // above the taskbar
-                                                                   // A taskbar at the top, or a second screen to the left.
-        assert_eq!(near(30, 700, 60, 1080, 12), 60 + 12);
-        assert_eq!(near(-100, 500, -1920, 0, 12), -500 - 12);
+    fn the_window_opens_in_the_corner_by_the_tray() {
+        // A screen of 1920 x 1020, without the taskbar at the bottom.
+        assert!(is_far_side(1505, 0, 1920) && is_far_side(1050, 0, 1020));
+        assert_eq!(against_the_side(true, 466, 0, 1920, 15), 1920 - 466 - 15);
+        assert_eq!(against_the_side(true, 673, 0, 1020, 15), 1020 - 673 - 15);
+        // The pop-up starts at 927: end exactly there, because it has its own edge.
+        assert_eq!(against_the_side(true, 673, 0, 927 + 15, 15), 927 - 673);
+        // A taskbar at the top, or a second screen to the left.
+        assert!(!is_far_side(30, 60, 1080));
+        assert_eq!(against_the_side(false, 700, 60, 1080, 12), 60 + 12);
+        assert_eq!(against_the_side(true, 500, -1920, 0, 12), -500 - 12);
         // A window as tall as the screen still fits exactly.
-        assert_eq!(near(1050, 1020, 0, 1020, 12), 0);
+        assert_eq!(against_the_side(true, 1020, 0, 1020, 12), 0);
+        assert_eq!(against_the_side(false, 1020, 0, 1020, 12), 0);
     }
 
     #[test]
