@@ -25,7 +25,7 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 | Memory, in the tray | Under 1 MB |
 | Memory, with the settings window open | About 10 MB, given back when you close it |
 
-Measured with version 0.1.2 on Windows 11. The memory is what Task Manager shows. Windows also sets aside about 5 MB for KeyLight while it is in the tray, most of which isn't in use.
+The memory was measured with version 0.1.2 on Windows 11, and is what Task Manager shows. Windows also sets aside about 5 MB for KeyLight while it is in the tray, most of which isn't in use.
 
 ## Supported laptops
 
