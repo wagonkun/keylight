@@ -90,7 +90,8 @@ pub fn open(x: i32, y: i32, model: Model, on_choice: Rc<dyn Fn(Choice)>) -> Resu
     }
 }
 
-fn close() {
+/// Closes the menu, if it is open.
+pub fn close() {
     if let Some(window) = with_open(|menu| menu.window) {
         let _ = unsafe { DestroyWindow(window) };
     }

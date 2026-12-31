@@ -408,8 +408,7 @@ impl State {
             Event::Pause => {
                 // You made a new choice, so there is nothing left to undo.
                 self.before_it_went_off = None;
-                self.brain.pause();
-                None
+                self.brain.pause(now)
             }
             Event::ResumeAutomatic => {
                 self.before_it_went_off = None;
@@ -546,6 +545,17 @@ mod tests {
         assert_eq!(lamp.level.get(), Level::Dim);
         state.countdown(&lamp, now + AFTER_TIMEOUT).unwrap();
         assert_eq!(lamp.level.get(), Level::Off);
+    }
+
+    #[test]
+    fn pausing_with_the_keyboard_puts_the_real_light_back() {
+        let (mut state, lamp, _, now) = start_dark();
+        state.handle(&lamp, &Event::Activity, now).unwrap(); // the Ctrl key
+        let soon = now + Duration::from_millis(300);
+        state.handle(&lamp, &Event::Pause, soon).unwrap();
+        assert_eq!(lamp.level.get(), Level::Off);
+        state.look(&lamp, soon + SETTLING).unwrap();
+        assert_eq!(state.brain.mode(), Mode::Paused);
     }
 
     #[test]

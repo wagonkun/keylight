@@ -13,6 +13,7 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 - **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse.
 - **Lives in the tray.** Click its icon to show the settings window, and click anywhere else to put it away. Right-click for Pause and Exit.
 - **Works without a mouse.** Hold Ctrl in the settings window to see which key does what.
+- **Pause from any program.** Switch on the shortcut Ctrl+Alt+K in the settings window, and use it again to resume.
 - **Small and quiet.** One small file, very little memory, almost no processor time, and no administrator rights.
 
 ## Space and memory

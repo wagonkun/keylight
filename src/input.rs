@@ -62,6 +62,14 @@ impl Default for Sources {
 }
 
 impl Sources {
+    /// Everything switched off.
+    pub const NONE: Sources = Sources {
+        built_in_keyboard: false,
+        external_keyboards: false,
+        touchpad: false,
+        mouse: false,
+    };
+
     /// Is this source switched on?
     pub fn allow(&self, source: Source) -> bool {
         match source {

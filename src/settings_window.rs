@@ -60,13 +60,20 @@ const LOOK_AGAIN: u32 = 250;
 /// What you did in the window.
 #[derive(Clone, Copy)]
 pub enum Action {
-    /// `finished` is false while you are still dragging a slider.
     Change {
         settings: Settings,
+        /// False while you are still dragging a slider.
         finished: bool,
+        /// You chose Dim or Bright, so let the real light show what that looks like.
+        show_light: bool,
     },
     Pause,
     Resume,
+    /// Switch Ctrl+Alt+K on or off. Not a `Change`, because it may fail. The app says what
+    /// came of it with `show_shortcut`.
+    PauseShortcut(bool),
+    /// The window has gone. (Not when KeyLight itself ends.)
+    Closed,
 }
 
 struct SettingsWindow {
@@ -291,7 +298,17 @@ pub fn close() {
         return;
     }
     if with_open(|open| open.take_off(true)) == Some(false) {
-        close_now();
+        close_and_tell();
+    }
+}
+
+/// Closes the window, and tells the app that you did.
+fn close_and_tell() {
+    // Closing throws the window's data away, so get the function out first.
+    let on_action = with_open(|open| open.on_action.clone());
+    close_now();
+    if let Some(on_action) = on_action {
+        on_action(Action::Closed);
     }
 }
 
@@ -320,6 +337,14 @@ pub fn show_state(mode: Mode, light: Level, contact: Contact) {
     });
 }
 
+/// Tells the window whether Ctrl+Alt+K works now.
+pub fn show_shortcut(works: bool) {
+    with_open(|open| {
+        open.model.shortcut_works = works;
+        open.refresh();
+    });
+}
+
 /// Does Windows itself use dark mode for apps?
 pub fn windows_uses_dark_mode() -> bool {
     // The REGISTRY is Windows' own database of settings.
@@ -339,13 +364,22 @@ pub fn windows_uses_dark_mode() -> bool {
     result.is_ok() && light == 0
 }
 
+/// What to remember after a click on the day/night switch. `None` = follow Windows.
+///
+/// Did you pick the same as Windows? Then there is nothing special to remember, and we
+/// follow Windows again. That way there is a way back without an extra button. If you pick
+/// the other one, it stays that way, also when Windows changes later.
+fn own_choice(night: bool, windows_is_dark: bool) -> Option<bool> {
+    (night != windows_is_dark).then_some(night)
+}
+
 /// Makes the whole window see-through: 0 = invisible, 255 = solid.
-fn set_alpha(window: HWND, alpha: u8) {
+pub fn set_alpha(window: HWND, alpha: u8) {
     let _ = unsafe { SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA) };
 }
 
 /// Has animation been switched off in Windows' accessibility settings?
-fn animations_are_off() -> bool {
+pub fn animations_are_off() -> bool {
     let mut on = BOOL::from(true);
     let pointer = &mut on as *mut _ as *mut _;
     let asked = unsafe {
@@ -395,7 +429,7 @@ pub fn work_area(window: HWND) -> RECT {
 /// the icon. But Windows keeps icons it hides in a little pop-up, which opens above the
 /// taskbar. If our icon is in there, the window goes above the middle of the whole
 /// pop-up, so that the two line up.
-fn place_for(
+pub fn place_for(
     (width, height): (i32, i32),
     icon: POINT,
     popup: Option<RECT>,
@@ -890,6 +924,7 @@ impl SettingsWindow {
         Action::Change {
             settings: self.model.settings,
             finished,
+            show_light: false,
         }
     }
 
@@ -929,14 +964,22 @@ impl SettingsWindow {
             Control::Touchpad => sources.touchpad = !sources.touchpad,
             Control::Mouse => sources.mouse = !sources.mouse,
             Control::StartWithWindows => settings.start_with_windows = !settings.start_with_windows,
+            Control::PauseShortcut => {
+                return Some(Action::PauseShortcut(!self.model.shortcut_works));
+            }
             Control::DayNight => {
                 self.model.night = !self.model.night;
-                settings.night = Some(self.model.night);
+                settings.night = own_choice(self.model.night, windows_uses_dark_mode());
                 colour_edge(self.window, self.model.night);
             }
         }
         self.refresh();
-        Some(self.changed(true))
+        Some(Action::Change {
+            settings: self.model.settings,
+            finished: true,
+            // Also if it was that already: maybe you just want to see it.
+            show_light: matches!(control, Control::Dim | Control::Bright),
+        })
     }
 
     /// Windows' own light/dark setting may have changed. Follow it, unless you
@@ -980,7 +1023,7 @@ extern "system" fn window_procedure(
         WM_TIMER if wparam.0 == FLIGHT => {
             // First finish with the window's data, and only then destroy the window.
             if with_open(|open| open.fly()) == Some(true) {
-                close_now();
+                close_and_tell();
             }
             done
         }
@@ -1229,6 +1272,15 @@ fn tell_app(action: Option<Option<Action>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_the_same_as_windows_follows_windows_again() {
+        for windows_is_dark in [true, false] {
+            let other = !windows_is_dark;
+            assert_eq!(own_choice(other, windows_is_dark), Some(other));
+            assert_eq!(own_choice(windows_is_dark, windows_is_dark), None);
+        }
+    }
 
     #[test]
     fn resizing_keeps_the_shape_and_the_opposite_side() {

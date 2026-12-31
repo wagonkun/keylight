@@ -10,6 +10,7 @@
 //! All sizes are in DIPs (device-independent pixels). On a screen set to 150 %,
 //! Direct2D turns one DIP into 1.5 real pixels, so everything stays sharp.
 
+use crate::input::Sources;
 use crate::little_keyboard::{place_of_letter, Held, KEYS, ROWS};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS};
@@ -63,13 +64,15 @@ pub enum Control {
     Touchpad,
     Mouse,
     StartWithWindows,
+    /// Ctrl+Alt+K in every program. See shortcut.rs.
+    PauseShortcut,
     DayNight,
     Minimise,
     Close,
 }
 
 /// All controls, in the order the Tab key visits them.
-pub const CONTROLS: [Control; 14] = [
+pub const CONTROLS: [Control; 15] = [
     Control::Automatic,
     Control::Paused,
     Control::Dim,
@@ -81,6 +84,7 @@ pub const CONTROLS: [Control; 14] = [
     Control::Touchpad,
     Control::Mouse,
     Control::StartWithWindows,
+    Control::PauseShortcut,
     Control::DayNight,
     Control::Minimise,
     Control::Close,
@@ -99,7 +103,7 @@ const GRID: [&[Control]; 7] = [
         Control::Touchpad,
         Control::Mouse,
     ],
-    &[Control::StartWithWindows],
+    &[Control::StartWithWindows, Control::PauseShortcut],
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,6 +153,7 @@ pub fn shortcut(control: Control) -> char {
         Control::Touchpad => '3',
         Control::Mouse => '4',
         Control::StartWithWindows => ' ',
+        Control::PauseShortcut => 'K', // the same letter as in Ctrl+Alt+K
         Control::DayNight => 'N',
         Control::Minimise => 'M',
         Control::Close => 'W', // as in most programs
@@ -168,6 +173,7 @@ pub fn is_slider(control: Control) -> bool {
 pub fn place(control: Control) -> D2D_RECT_F {
     let source_width = (FULL - 3.0 * 12.0) / 4.0;
     let source = |i: f32| area(LEFT + (source_width + 12.0) * i, 552.0, source_width, 70.0);
+    let half = (FULL - 12.0) / 2.0;
     match control {
         Control::DayNight => area(RIGHT - 128.0, 14.0, 56.0, 26.0),
         Control::Minimise => area(RIGHT - 54.0, 13.0, 28.0, 28.0),
@@ -182,7 +188,8 @@ pub fn place(control: Control) -> D2D_RECT_F {
         Control::OtherKeys => source(1.0),
         Control::Touchpad => source(2.0),
         Control::Mouse => source(3.0),
-        Control::StartWithWindows => area(LEFT, 642.0, FULL, 38.0),
+        Control::StartWithWindows => area(LEFT, 642.0, half, 38.0),
+        Control::PauseShortcut => area(RIGHT - half, 642.0, half, 38.0),
     }
 }
 
@@ -213,6 +220,8 @@ pub struct Model {
     pub night: bool,
     /// The control the Tab key is on, once you have used the keyboard.
     pub focus: Option<Control>,
+    /// Does Ctrl+Alt+K work now? Not if another program has those keys, for example.
+    pub shortcut_works: bool,
     /// Are you holding Ctrl? Then the window shows which key does what.
     pub shortcuts: bool,
 }
@@ -220,8 +229,16 @@ pub struct Model {
 impl Model {
     /// Pausing makes no sense if KeyLight can't control the light in the first place.
     pub fn can_use(&self, control: Control) -> bool {
-        let is_mode = matches!(control, Control::Automatic | Control::Paused);
-        !(is_mode && self.contact == Contact::Unsupported)
+        let pauses = matches!(
+            control,
+            Control::Automatic | Control::Paused | Control::PauseShortcut
+        );
+        !(pauses && self.contact == Contact::Unsupported)
+    }
+
+    /// Are all four "Wakes up for" keys off? Then automatic mode never does anything.
+    pub fn nothing_wakes_it(&self) -> bool {
+        self.settings.sources == Sources::NONE
     }
 
     /// Do the settings for the light have no effect at the moment?
@@ -243,6 +260,7 @@ impl Model {
             Control::Touchpad => settings.sources.touchpad,
             Control::Mouse => settings.sources.mouse,
             Control::StartWithWindows => settings.start_with_windows,
+            Control::PauseShortcut => self.shortcut_works,
             _ => false,
         }
     }
@@ -508,13 +526,12 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
     let (from, to) = (place(first).top - 6.0, place(Control::Mouse).bottom + 12.0);
     pen.fade_out(area(0.0, from, WIDTH, to - from));
 
-    // --- The space bar ---
-    let (top, _) = pen.key_with_text(Control::StartWithWindows, "Start with Windows");
-    pen.indicator(
-        RIGHT - 16.0,
-        (top.top + top.bottom) / 2.0,
-        Control::StartWithWindows,
-    );
+    // --- The bottom row: about KeyLight itself, not about the light ---
+    pen.key_with_lamp(Control::StartWithWindows, "Start with Windows");
+    pen.key_with_lamp(Control::PauseShortcut, "Ctrl+Alt+K pauses");
+    if !model.can_use(Control::PauseShortcut) {
+        pen.fade_out(grow(place(Control::PauseShortcut), 5.0));
+    }
     let line = area(LEFT, 691.0, FULL, 18.0);
     pen.text("Hold Ctrl for shortcuts", &fonts.small_key, line, quiet);
 
@@ -526,6 +543,82 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
             pen.shortcut_badge(control);
         }
     }
+    Ok(())
+}
+
+// --- The messages on the screen ---
+
+/// The messages that notice.rs can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Notice {
+    /// You used the shortcut, and this is the result.
+    Paused,
+    Automatic,
+    /// The shortcut is switched on, but another program was first.
+    ShortcutTaken,
+    /// You closed the window. That doesn't end KeyLight.
+    StillRunning,
+}
+
+pub const NOTICE_WIDTH: f32 = 300.0;
+
+pub fn notice_height(notice: Notice) -> f32 {
+    match notice {
+        Notice::StillRunning => 82.0, // this text needs two lines
+        _ => 64.0,
+    }
+}
+
+/// The two lines of a message.
+fn notice_text(model: &Model, notice: Notice) -> (&'static str, &'static str) {
+    let lost = model.contact == Contact::Lost;
+    match notice {
+        Notice::Paused if lost => ("Paused", "Can't reach the light right now"),
+        Notice::Paused => ("Paused", "The light stays as it is"),
+        Notice::Automatic if lost => ("Automatic", "Can't reach the light right now"),
+        Notice::Automatic if model.nothing_wakes_it() => ("Automatic", "Nothing wakes the light"),
+        Notice::Automatic => ("Automatic", "The light follows your typing"),
+        Notice::ShortcutTaken => ("Ctrl+Alt+K is taken", "Another program already uses it"),
+        Notice::StillRunning => (
+            "KeyLight is still running",
+            "Its icon is next to the clock, maybe under the ^ arrow.",
+        ),
+    }
+}
+
+/// Draws a message: a key on the left and the text next to it.
+pub fn draw_notice(
+    target: &ID2D1RenderTarget,
+    fonts: &Fonts,
+    model: &Model,
+    notice: Notice,
+) -> Result<()> {
+    let look = Look::goal(model, None, None, &Held::NONE);
+    let pen = Pen::new(target, fonts, &look)?;
+    let height = notice_height(notice);
+    let cap = area(16.0, (height - 38.0) / 2.0, 40.0, 34.0);
+
+    // The key for our icon looks like the icon itself, so that you know what to look for:
+    // lit if the light is, with a short line like a space bar.
+    let about_the_icon = notice == Notice::StillRunning;
+    let lit = !about_the_icon || model.light != Level::Off;
+    let (top, ink) = pen.keycap(cap, f32::from(lit), 0.0, 0.0);
+    match notice {
+        Notice::Paused => pen.text("\u{E769}", &fonts.menu_icon, top, ink),
+        Notice::Automatic => pen.text("\u{E768}", &fonts.menu_icon, top, ink),
+        Notice::ShortcutTaken => pen.text("!", &fonts.key, top, ink),
+        Notice::StillRunning => {
+            let line = area(top.left + 11.0, top.bottom - 13.0, 18.0, 4.0);
+            pen.fill(line, 2.0, ink);
+        }
+    }
+
+    let (title, detail) = notice_text(model, notice);
+    let (left, width) = (72.0, NOTICE_WIDTH - 72.0 - 14.0);
+    let line = area(left, 10.0, width, 24.0);
+    pen.text(title, &fonts.name, line, pen.theme.text);
+    let rest = area(left, 34.0, width, height - 34.0 - 10.0);
+    pen.text(detail, &fonts.small, rest, pen.theme.quiet_text);
     Ok(())
 }
 
@@ -641,6 +734,10 @@ fn headline(model: &Model) -> (&'static str, String) {
     let typing = spoken_time(model.settings.typing_seconds);
     let longer = spoken_time(model.settings.override_seconds);
     match model.mode {
+        Mode::Automatic if model.nothing_wakes_it() => (
+            "Nothing wakes the light",
+            "Switch on at least one key under \"Wakes up for\"".into(),
+        ),
         Mode::Automatic => (
             "Following your typing",
             format!("The light goes off {typing} after you stop"),
@@ -802,6 +899,12 @@ impl<'a> Pen<'a> {
         let (top, ink) = self.key(control);
         self.text(label, &self.fonts.key, top, ink);
         (top, ink)
+    }
+
+    /// A wide key with a lamp at its right end.
+    fn key_with_lamp(&self, control: Control, label: &str) {
+        let (top, _) = self.key_with_text(control, label);
+        self.indicator(top.right - 16.0, (top.top + top.bottom) / 2.0, control);
     }
 
     fn key_with_icon(&self, control: Control, icon: &str, label: &str) {
@@ -1119,6 +1222,7 @@ mod tests {
             contact: Contact::Fine,
             night: false,
             focus: None,
+            shortcut_works: false,
             shortcuts: false,
         }
     }
@@ -1203,6 +1307,21 @@ mod tests {
         model.contact = Contact::Unsupported;
         assert_eq!(lit(&model), [false, false]);
         assert!(!model.can_use(Control::Paused) && model.can_use(Control::Close));
+    }
+
+    #[test]
+    fn it_says_so_when_nothing_wakes_the_light() {
+        let mut model = model(Mode::Automatic);
+        assert_eq!(headline(&model).0, "Following your typing");
+        model.settings.sources = Sources::NONE;
+        assert_eq!(headline(&model).0, "Nothing wakes the light");
+        assert_eq!(
+            notice_text(&model, Notice::Automatic).1,
+            "Nothing wakes the light"
+        );
+        // While paused that isn't the reason why nothing happens, so don't mention it.
+        model.mode = Mode::Paused;
+        assert_eq!(headline(&model).0, "Paused");
     }
 
     #[test]

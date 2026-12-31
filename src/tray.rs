@@ -1,6 +1,7 @@
 //! THE TRAY ICON: the little key next to the clock. Its menu is in tray_menu.rs.
 
 use crate::logic::{Contact, Level, Mode};
+use crate::view::Model;
 use std::cell::Cell;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
@@ -39,11 +40,15 @@ impl Tray {
     }
 
     /// Adds the icon, or updates it. Returns false if the taskbar isn't ready yet.
-    pub fn show(&self, mode: Mode, light: Level, contact: Contact) -> bool {
+    pub fn show(&self, model: &Model) -> bool {
+        let (mode, light) = (model.mode, model.light);
         // `match` can look at two things at once.
-        let tip = match (contact, mode) {
+        let tip = match (model.contact, mode) {
             (Contact::Lost, _) => "KeyLight: can't reach the light",
             (Contact::Unsupported, _) => "KeyLight: this light isn't supported yet",
+            (Contact::Fine, Mode::Automatic) if model.nothing_wakes_it() => {
+                "KeyLight: nothing wakes the light"
+            }
             (Contact::Fine, Mode::Automatic) => "KeyLight: following your typing",
             (Contact::Fine, Mode::ManualOn) => "KeyLight: staying on",
             (Contact::Fine, Mode::ManualOff) => "KeyLight: staying off",

@@ -23,10 +23,15 @@ pub struct Settings {
     pub sources: Sources,
     /// startup.rs makes this one work.
     pub start_with_windows: bool,
-    /// `None` = follow Windows, until you use the day/night switch.
+    /// Do you WANT Ctrl+Alt+K to pause and resume in every program? See shortcut.rs.
+    /// (Whether it works at the moment is something else: `Model::shortcut_works`.)
+    pub pause_shortcut: bool,
+    /// `None` = follow Windows. Otherwise what you chose with the day/night switch.
     pub night: Option<bool>,
     /// The size of the settings window. 100 = the normal size.
     pub window_percent: u32,
+    /// Do you know that KeyLight stays next to the clock? If not, it says so once.
+    pub knows_the_tray: bool,
 }
 
 impl Default for Settings {
@@ -37,8 +42,11 @@ impl Default for Settings {
             override_seconds: 120,
             sources: Sources::default(),
             start_with_windows: true,
+            // Off, because the keys are then taken away from every other program.
+            pause_shortcut: false,
             night: None,
             window_percent: 100,
+            knows_the_tray: false,
         }
     }
 }
@@ -104,7 +112,8 @@ impl Settings {
         format!(
             "brightness = {}\ntyping_seconds = {}\noverride_seconds = {}\n\
              built_in_keyboard = {}\nexternal_keyboards = {}\ntouchpad = {}\nmouse = {}\n\
-             start_with_windows = {}\ntheme = {night}\nwindow_percent = {}\n",
+             start_with_windows = {}\npause_shortcut = {}\ntheme = {night}\n\
+             window_percent = {}\nknows_the_tray = {}\n",
             if bright { "bright" } else { "dim" },
             self.typing_seconds,
             self.override_seconds,
@@ -113,7 +122,9 @@ impl Settings {
             self.sources.touchpad,
             self.sources.mouse,
             self.start_with_windows,
+            self.pause_shortcut,
             self.window_percent,
+            self.knows_the_tray,
         )
     }
 
@@ -148,6 +159,8 @@ impl Settings {
                 "touchpad" => s.sources.touchpad = yes_no(s.sources.touchpad),
                 "mouse" => s.sources.mouse = yes_no(s.sources.mouse),
                 "start_with_windows" => s.start_with_windows = yes_no(s.start_with_windows),
+                "pause_shortcut" => s.pause_shortcut = yes_no(s.pause_shortcut),
+                "knows_the_tray" => s.knows_the_tray = yes_no(s.knows_the_tray),
                 "window_percent" => s.window_percent = number(s.window_percent, WINDOW_LIMITS),
                 "theme" => {
                     s.night = match value {
@@ -181,8 +194,10 @@ mod tests {
             typing_seconds: 12,
             override_seconds: 300,
             start_with_windows: false,
+            pause_shortcut: true,
             night: Some(true),
             window_percent: 135,
+            knows_the_tray: true,
             ..Settings::default()
         };
         settings.sources.mouse = true;

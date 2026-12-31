@@ -94,7 +94,13 @@ pub struct Brain {
     light: Level,
     /// When the last key press happened. Rest time is measured from here.
     last_activity: Instant,
+    /// When typing last turned the light on. `None` = it hasn't yet.
+    typing_lit_it: Option<Instant>,
 }
+
+/// If typing turned the light on less than this long before you paused, then it was the
+/// pausing itself that did it. See `Brain::pause`.
+const JUST_NOW: Duration = Duration::from_secs(1);
 
 // `impl Brain` holds the functions that belong to `Brain`.
 //
@@ -120,6 +126,7 @@ impl Brain {
             mode,
             light,
             last_activity: now,
+            typing_lit_it: None,
         }
     }
 
@@ -141,7 +148,12 @@ impl Brain {
         // `match` picks a branch based on the value. Rust insists that every
         // possible mode is handled, so we can't forget one.
         match self.mode {
-            Mode::Automatic => self.set_light(self.rules.brightness),
+            Mode::Automatic => {
+                if self.light == Level::Off {
+                    self.typing_lit_it = Some(now);
+                }
+                self.set_light(self.rules.brightness)
+            }
             // In the other modes, typing doesn't change the light.
             Mode::ManualOn | Mode::ManualOff | Mode::Paused => None,
         }
@@ -190,9 +202,23 @@ impl Brain {
         }
     }
 
-    /// You chose "Pause" in the tray menu. The light stays exactly as it is.
-    pub fn pause(&mut self) {
+    /// You chose "Pause". The light stays as it was.
+    ///
+    /// "As it WAS", because pausing with the keyboard is typing too. Imagine the light is
+    /// off and you press Ctrl+Alt+K. The Ctrl key turns the light on, a moment later the K
+    /// pauses, and the light would stay on until you resume. So if typing turned it on only
+    /// just now, it goes off again.
+    pub fn pause(&mut self, now: Instant) -> Option<Level> {
+        let by_pausing = self.mode == Mode::Automatic
+            && self
+                .typing_lit_it
+                .is_some_and(|lit| now.saturating_duration_since(lit) < JUST_NOW);
         self.mode = Mode::Paused;
+        if by_pausing {
+            self.set_light(Level::Off)
+        } else {
+            None
+        }
     }
 
     /// You chose "Resume automatic" in the tray menu.
@@ -341,7 +367,7 @@ mod tests {
     fn paused_means_hands_off() {
         let (mut brain, t) = start_dark();
         brain.activity(t);
-        brain.pause();
+        assert_eq!(brain.pause(t + secs(3)), None); // the light stays on
         assert_eq!(brain.tick(t + secs(9999)), None);
         assert_eq!(brain.activity(t + secs(9999)), None);
         // Fn+Space still works on the laptop, but KeyLight stays paused.
@@ -396,9 +422,32 @@ mod tests {
     }
 
     #[test]
+    fn pausing_with_the_keyboard_does_not_leave_the_light_on() {
+        let (mut brain, t) = start_dark();
+        let soon = t + Duration::from_millis(300);
+        // It was off, and the Ctrl key of the shortcut turned it on.
+        assert_eq!(brain.activity(t), Some(Level::Dim));
+        assert_eq!(brain.pause(soon), Some(Level::Off));
+        assert_eq!(brain.mode(), Mode::Paused);
+
+        // It was on already: then it stays on, however fast you are.
+        brain.resume_automatic(t + secs(10));
+        brain.activity(t + secs(10));
+        brain.activity(t + secs(12));
+        assert_eq!(brain.pause(t + secs(12)), None);
+        assert_eq!(brain.light(), Level::Dim);
+
+        // And if YOU turned it on with Fn+Space, pausing never touches it.
+        let (mut brain, t) = start_dark();
+        brain.activity(t);
+        brain.fn_space(Level::Bright, t);
+        assert_eq!(brain.pause(t), None);
+    }
+
+    #[test]
     fn waking_up_does_not_end_a_pause() {
         let (mut brain, t) = start_dark();
-        brain.pause();
+        brain.pause(t);
         brain.woke_from_sleep(Level::Bright, t);
         assert_eq!(brain.mode(), Mode::Paused);
     }

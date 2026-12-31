@@ -6,16 +6,18 @@
 //! while we are fetching. The settings window isn't always open, so this window
 //! exists for the messages that must always arrive. It is never made visible.
 
-use crate::dialog::{self, Mood};
+use crate::dialog::{self, Mood, Question};
 use crate::input::{self, Sources};
 use crate::install;
 use crate::logic::{Contact, Level, Mode};
+use crate::notice;
 use crate::settings::Settings;
 use crate::settings_window::{self, Action};
+use crate::shortcut;
 use crate::startup;
 use crate::tray::{self, Tray, TrayEvent, WM_TRAY};
 use crate::tray_menu;
-use crate::view::{Choice, Model};
+use crate::view::{Choice, Model, Notice};
 use crate::worker::{self, Event, Update};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -62,6 +64,8 @@ struct App {
     mode: Cell<Mode>,
     light: Cell<Level>,
     contact: Cell<Contact>,
+    /// Do we have the keys Ctrl+Alt+K now? What you WANT is in `settings`.
+    shortcut_works: Cell<bool>,
     last_sent: Cell<Option<Instant>>,
     /// When you last clicked the tray icon.
     last_click: Cell<Option<Instant>>,
@@ -126,6 +130,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         mode: Cell::new(Mode::Automatic),
         light: Cell::new(Level::Off),
         contact: Cell::new(Contact::Fine),
+        shortcut_works: Cell::new(false),
         last_sent: Cell::new(None),
         last_click: Cell::new(None),
     };
@@ -138,6 +143,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         app.notice_admin_typing(settings.sources);
         app.send(Event::OurTurn(we_have_the_screen()));
         app.show_state();
+        app.start_shortcut();
         if show_settings {
             app.open_settings(true);
         }
@@ -258,6 +264,9 @@ extern "system" fn window_procedure(
         WM_INPUT => with_app(|app| app.on_input(lparam)),
         WM_NEWS => with_app(App::read_news),
         WM_TRAY => with_app(|app| app.on_tray(wparam, lparam)),
+        // Ctrl+Alt+K, in any program. It is the only shortcut we have, so there is no
+        // need to check which one it was.
+        WM_HOTKEY => with_app(App::on_shortcut),
         WM_OPEN_SETTINGS => with_app(|app| app.open_settings(true)),
         WM_TIMER if wparam.0 == TRAY_RETRY => with_app(App::show_state),
         // The laptop may be going to sleep, or may just have woken up.
@@ -272,6 +281,8 @@ extern "system" fn window_procedure(
         WM_DESTROY => {
             with_app(|app| app.tray.remove());
             settings_window::close_now();
+            notice::close();
+            tray_menu::close();
             unsafe { PostQuitMessage(0) }
         }
         _ => with_app(|app| {
@@ -312,6 +323,105 @@ impl App {
         }
     }
 
+    /// You clicked the switch for Ctrl+Alt+K.
+    fn pause_shortcut(&self, on: bool) {
+        let owner = settings_window::window();
+        if let Some(letter) = shortcut::letter_it_would_take().filter(|_| on) {
+            let text = format!(
+                "On your keyboard, AltGr+K types \"{letter}\". Windows can't tell AltGr from \
+                 Ctrl+Alt, so you couldn't type that letter any more."
+            );
+            let question = Question {
+                mood: Mood::Fine,
+                title: "You would lose a letter",
+                text: &text,
+                switches: &[],
+                buttons: &["Leave it off", "Switch it on anyway"],
+            };
+            if dialog::ask(owner, &question).button != Some(1) {
+                return;
+            }
+        }
+        if self.take_the_keys(on) {
+            return self.want_shortcut(on);
+        }
+        // Did you want it already? Then KeyLight tries at every start, and says so if it
+        // fails. That could go on forever, so here you can put an end to it.
+        let wanted = self.settings.get().pause_shortcut;
+        let buttons: &[&str] = if wanted {
+            &["Try again at the next start", "Stop trying"]
+        } else {
+            &["OK"]
+        };
+        let question = Question {
+            mood: Mood::Problem,
+            title: "Ctrl+Alt+K is taken",
+            text: "Another program already uses these keys. Close that program or change its \
+                   shortcut, and then switch this on again.",
+            switches: &[],
+            buttons,
+        };
+        if dialog::ask(owner, &question).button == Some(1) {
+            self.want_shortcut(false);
+        }
+    }
+
+    /// Saves whether you want the shortcut.
+    fn want_shortcut(&self, wanted: bool) {
+        let mut settings = self.settings.get();
+        settings.pause_shortcut = wanted;
+        self.settings.set(settings);
+        let _ = settings.save();
+    }
+
+    /// Switches the shortcut on when KeyLight starts, if you want it.
+    fn start_shortcut(&self) {
+        // Another program may have been first. Then the switch in the window is off, because
+        // it shows what is really going on. But your choice stays saved, so we try again the
+        // next time KeyLight starts.
+        if self.settings.get().pause_shortcut && !self.take_the_keys(true) {
+            notice::show(Notice::ShortcutTaken, self.model(), self.tray.place());
+        }
+    }
+
+    /// Asks Windows for the keys, or gives them back. Returns false if that didn't work.
+    fn take_the_keys(&self, on: bool) -> bool {
+        let worked = shortcut::listen(self.window, on).is_ok();
+        self.shortcut_works.set(on && worked);
+        settings_window::show_shortcut(on && worked);
+        worked
+    }
+
+    /// You pressed Ctrl+Alt+K.
+    fn on_shortcut(&self) {
+        if self.contact.get() == Contact::Unsupported {
+            return; // there is nothing to pause
+        }
+        let result = if self.mode.get() == Mode::Paused {
+            self.resume();
+            Notice::Automatic
+        } else {
+            self.pause();
+            Notice::Paused
+        };
+        // In the settings window you can see it happen, so then a message is too much.
+        if !settings_window::is_in_sight() {
+            notice::show(result, self.model(), None);
+        }
+    }
+
+    /// Remembers that you know about the tray icon. Returns true if that is new.
+    fn learn_about_the_tray(&self) -> bool {
+        let mut settings = self.settings.get();
+        if settings.knows_the_tray {
+            return false;
+        }
+        settings.knows_the_tray = true;
+        self.settings.set(settings);
+        let _ = settings.save();
+        true
+    }
+
     /// Sends the worker a message. This only fails once the worker has stopped,
     /// and then it doesn't matter any more.
     fn send(&self, event: Event) {
@@ -344,6 +454,8 @@ impl App {
 
     /// Takes everything the worker reported out of the letterbox.
     fn read_news(&self) {
+        let unsupported = || self.contact.get() == Contact::Unsupported;
+        let before = unsupported();
         while let Ok(update) = self.news.try_recv() {
             match update {
                 Update::State { mode, light } => {
@@ -355,6 +467,13 @@ impl App {
                 Update::Unsupported => self.contact.set(Contact::Unsupported),
             }
         }
+        // Without a light there is nothing to pause, so other programs can have the keys.
+        // If it turns out that there is one after all, ask for them again.
+        if unsupported() && !before {
+            self.take_the_keys(false);
+        } else if before && !unsupported() {
+            self.start_shortcut();
+        }
         self.show_state();
     }
 
@@ -363,7 +482,7 @@ impl App {
         let (mode, light, contact) = (self.mode.get(), self.light.get(), self.contact.get());
         settings_window::show_state(mode, light, contact);
         unsafe {
-            if self.tray.show(mode, light, contact) {
+            if self.tray.show(&self.model()) {
                 let _ = KillTimer(Some(self.window), TRAY_RETRY);
             } else {
                 // Right after logging in the taskbar may not be ready. Try again in 2 s.
@@ -373,7 +492,11 @@ impl App {
     }
 
     fn on_tray(&self, wparam: WPARAM, lparam: LPARAM) {
-        match tray::decode(wparam, lparam) {
+        let event = tray::decode(wparam, lparam);
+        if event.is_some() {
+            self.learn_about_the_tray(); // you have found it by yourself
+        }
+        match event {
             Some(TrayEvent::Click) => self.on_tray_click(),
             Some(TrayEvent::Menu { x, y }) => {
                 let on_choice = Rc::new(|choice| with_app(|app| app.on_choice(choice)));
@@ -424,6 +547,7 @@ impl App {
                 .night
                 .unwrap_or_else(settings_window::windows_uses_dark_mode),
             focus: None,
+            shortcut_works: self.shortcut_works.get(),
             shortcuts: false,
         }
     }
@@ -458,14 +582,37 @@ impl App {
         match action {
             Action::Pause => self.pause(),
             Action::Resume => self.resume(),
-            Action::Change { settings, finished } => {
+            Action::PauseShortcut(on) => self.pause_shortcut(on),
+            Action::Closed => {
+                // The first time, you may think that KeyLight has ended.
+                if self.learn_about_the_tray() {
+                    notice::show(Notice::StillRunning, self.model(), self.tray.place());
+                }
+            }
+            Action::Change {
+                mut settings,
+                finished,
+                show_light,
+            } => {
+                // The window got its copy of the settings when it opened. It never changes
+                // these two itself, so ours are newer.
+                let ours = self.settings.get();
+                settings.knows_the_tray = ours.knows_the_tray;
+                settings.pause_shortcut = ours.pause_shortcut;
                 let old = self.settings.replace(settings);
                 if old.rules() != settings.rules() {
                     self.send(Event::ChangeRules(settings.rules()));
                 }
+                if show_light {
+                    // To the brain this is the same as a key press: the light comes on and
+                    // goes off again after the usual time. And if you paused KeyLight or
+                    // used Fn+Space, it leaves the light alone, as it should.
+                    self.send(Event::Activity);
+                }
                 if old.sources != settings.sources {
                     let _ = input::listen(self.window, settings.sources);
                     self.notice_admin_typing(settings.sources);
+                    self.show_state(); // perhaps nothing wakes the light any more
                 }
                 // Don't write the file a hundred times while a slider moves.
                 if finished {
