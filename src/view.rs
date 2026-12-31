@@ -47,6 +47,10 @@ const KEY_DEPTH: f32 = 4.0;
 /// How far settings fade while they have no effect. More would look clearer, but then
 /// the text would be hard to read.
 const ASLEEP: f32 = 0.35;
+/// What the bottom line says on the right, so that you can tell which KeyLight you have.
+/// `env!` looks up the number in Cargo.toml while the program is being built, and `concat!`
+/// glues the two texts together. So there is only one place where the number is written.
+const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 /// How many lights a slider has.
 const LAMPS: usize = 40;
 
@@ -371,6 +375,7 @@ pub struct Fonts {
     value: IDWriteTextFormat,
     key: IDWriteTextFormat,
     small_key: IDWriteTextFormat,
+    version: IDWriteTextFormat,
     tiny_key: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
@@ -417,6 +422,7 @@ impl Fonts {
             value: make(text, 15.0, bold, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             key: make(text, 14.0, bold, centre)?,
             small_key: make(text, 12.5, normal, centre)?,
+            version: make(text, 13.0, normal, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             tiny_key: make(text, 9.5, bold, centre)?,
             icon: make(icons, 20.0, normal, centre)?,
             small_icon: make(icons, 11.0, normal, centre)?,
@@ -528,12 +534,13 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
 
     // --- The bottom row: about KeyLight itself, not about the light ---
     pen.key_with_lamp(Control::StartWithWindows, "Start with Windows");
-    pen.key_with_lamp(Control::PauseShortcut, "Ctrl+Alt+K pauses");
+    pen.key_with_lamp(Control::PauseShortcut, "Pause with Ctrl+Alt+K");
     if !model.can_use(Control::PauseShortcut) {
         pen.fade_out(grow(place(Control::PauseShortcut), 5.0));
     }
     let line = area(LEFT, 691.0, FULL, 18.0);
-    pen.text("Hold Ctrl for shortcuts", &fonts.small_key, line, quiet);
+    pen.text("Hold Ctrl for shortcuts", &fonts.small, line, quiet);
+    pen.text(VERSION, &fonts.version, line, quiet);
 
     if let Some(control) = model.focus {
         pen.focus_ring(control);
@@ -901,16 +908,16 @@ impl<'a> Pen<'a> {
         (top, ink)
     }
 
-    /// A wide key with a lamp at its right end.
+    /// A wide key with a lamp.
     fn key_with_lamp(&self, control: Control, label: &str) {
         let (top, _) = self.key_with_text(control, label);
-        self.indicator(top.right - 16.0, (top.top + top.bottom) / 2.0, control);
+        self.indicator(top, control);
     }
 
     fn key_with_icon(&self, control: Control, icon: &str, label: &str) {
         let (top, ink) = self.key(control);
         let width = top.right - top.left;
-        self.indicator(top.right - 12.0, top.top + 11.0, control);
+        self.indicator(top, control);
         let line = |y: f32, height: f32| area(top.left, top.top + y, width, height);
         self.text(icon, &self.fonts.icon, line(7.0, 32.0), ink);
         self.text(label, &self.fonts.small_key, line(39.0, 22.0), ink);
@@ -918,12 +925,13 @@ impl<'a> Pen<'a> {
 
     /// The small lamp on a key, like the one on Caps Lock. It means you can tell
     /// on from off without relying on colour alone.
-    fn indicator(&self, x: f32, y: f32, control: Control) {
-        self.key_lamp(x, y, self.look.on[control as usize]);
-    }
-
-    fn key_lamp(&self, x: f32, y: f32, on: f32) {
+    ///
+    /// It sits in the top right corner of every key that has one. Next to the text it would
+    /// fill the space on one side, and then centred text looks as if it isn't.
+    fn indicator(&self, top: D2D_RECT_F, control: Control) {
         let t = &self.theme;
+        let (x, y) = (top.right - 12.0, top.top + 11.0);
+        let on = self.look.on[control as usize];
         self.circle(x, y, 5.5, fade(t.lit_text, 0.18 * on));
         self.circle(x, y, 3.0, mix(fade(t.quiet_text, 0.45), t.lit_text, on));
     }

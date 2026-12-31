@@ -8,9 +8,10 @@ use crate::canvas::{
     colour_edge, is_repeat, key_counts, let_windows_animate, position, style_frame, tidy_memory,
     to_dips, Canvas, Painted,
 };
-use crate::flight::{Flight, Stage};
+use crate::flight::{towards_taskbar, Flight, Moment, Stage};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
+use crate::screen_clock::ScreenClock;
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
 use crate::tray;
 use crate::view::{self, is_slider, Control, Direction, Fonts, Look, Model, CONTROLS};
@@ -21,8 +22,8 @@ use std::time::Instant;
 use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, UpdateWindow, ValidateRect,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -41,10 +42,15 @@ const EDGE: f32 = 6.0;
 const CORNER: f32 = 16.0;
 /// How far the window stays from the taskbar and the edge of the screen, in DIPs.
 const GAP: f32 = 12.0;
-/// Our names for the timers that drive the animations: one for what is in the window,
-/// one for the window itself.
+/// Our name for the timer that drives the animations in the window.
 const ANIMATION: usize = 1;
+/// The window itself moves each time the screen shows a new picture. This is the message
+/// that says so. See screen_clock.rs.
+const NEXT_PICTURE: u32 = WM_APP + 5;
+/// While the screen is off there may be no new pictures, and then the window would never
+/// arrive or close. So this slow timer moves it too, every so many milliseconds.
 const FLIGHT: usize = 2;
+const FLIGHT_BACKUP: u32 = 100;
 /// Two more: save a slider you moved, and see whether you went to another program.
 const SAVE: usize = 3;
 const LOOK_AWAY: usize = 4;
@@ -98,15 +104,25 @@ struct SettingsWindow {
     last_step: Option<Instant>,
     /// Is an edge being dragged?
     resizing: bool,
-    /// The way from or to the tray icon, and when we last moved. `None` = at home.
-    flight: Option<(Flight, Instant)>,
-    /// Where the tray icon is.
-    icon: POINT,
+    /// The way from or to the taskbar. `None` = at home.
+    journey: Option<Journey>,
+    /// Which way the taskbar is. See `towards_taskbar`.
+    way: (f32, f32),
     /// `Rc` lets several places share one value, by counting who still uses it.
     /// (Python does this for every value; in C++ it is `shared_ptr`.)
     on_action: Rc<dyn Fn(Action)>,
     fonts: Fonts,
     canvas: Canvas,
+}
+
+/// The window is on its way.
+struct Journey {
+    flight: Flight,
+    /// When we last moved. `None` = we haven't yet.
+    last: Option<Instant>,
+    /// Says when to move. It stops when the journey is thrown away. The `_` tells Rust that
+    /// we never use it ourselves.
+    _clock: ScreenClock,
 }
 
 // Only one settings window can be open, and it lives here while it is.
@@ -125,7 +141,8 @@ fn with_open<R>(job: impl FnOnce(&mut SettingsWindow) -> R) -> Option<R> {
 
 /// Opens the window, or brings it to the front if it is open already.
 ///
-/// `icon` is where it comes from: the middle of the tray icon. `None` = we don't know.
+/// `icon` is the middle of the tray icon, and the window opens near it. `None` = we don't
+/// know where it is.
 ///
 /// `stays` is about what happens when you click in another program. True = the window
 /// stays, like a normal one. False = it goes away by itself, like Windows' own pop-ups by
@@ -140,8 +157,8 @@ pub fn open(
 ) -> Result<HWND> {
     let already_open = with_open(|open| {
         // If it is just flying away, call it back.
-        if let Some((flight, _)) = &mut open.flight {
-            flight.turn(false);
+        if let Some(journey) = &mut open.journey {
+            journey.flight.turn(false);
         }
         open.stays |= stays; // `|=` is "or": once it stays, it keeps doing so
         open.window
@@ -205,6 +222,12 @@ pub fn open(
         let gap = (GAP * GetDpiForWindow(window) as f32 / 96.0) as i32;
         let (x, y) = place_for((width, height), icon, tray::popup(), screen, gap);
         let _ = SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER);
+        let place = RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
         style_frame(window);
         let state = SettingsWindow {
             window,
@@ -219,8 +242,8 @@ pub fn open(
             held: Held::NONE,
             last_step: None,
             resizing: false,
-            flight: None,
-            icon,
+            journey: None,
+            way: towards_taskbar(place, icon),
             on_action,
             fonts,
             canvas,
@@ -232,6 +255,9 @@ pub fn open(
             set_alpha(window, 255);
         }
         let _ = ShowWindow(window, SW_SHOW);
+        // Draw it now instead of "soon". The first time takes longest, and it would hold up
+        // the first steps of the flight.
+        let _ = UpdateWindow(window);
         let _ = SetForegroundWindow(window);
         Ok(window)
     }
@@ -249,7 +275,8 @@ pub fn window() -> Option<HWND> {
 /// is at the spot where the middle of ours should be?
 pub fn is_in_sight() -> bool {
     let staying = with_open(|open| {
-        let leaving = open.flight.is_some_and(|(flight, _)| flight.is_leaving());
+        let journey = open.journey.as_ref();
+        let leaving = journey.is_some_and(|journey| journey.flight.is_leaving());
         (!leaving).then_some(open.window)
     });
     let Some(window) = staying.flatten() else {
@@ -290,7 +317,7 @@ fn you_went_elsewhere() -> bool {
     }
 }
 
-/// Sends the window back to the tray icon, if it is open. It closes when it gets there.
+/// Sends the window back to the taskbar, if it is open. It closes when it gets there.
 pub fn close() {
     // While one of our messages waits for an answer, the window behind it is disabled.
     // Windows would take the message away together with this window, so answer it first.
@@ -559,11 +586,11 @@ impl SettingsWindow {
         self.redraw();
     }
 
-    /// Starts the flight from the tray icon, or back to it. Returns false if there is
+    /// Starts the flight from the taskbar, or back to it. Returns false if there is
     /// nothing to see, because you don't want animations or the window is minimised.
     fn take_off(&mut self, leaving: bool) -> bool {
-        if let Some((flight, _)) = &mut self.flight {
-            flight.turn(leaving);
+        if let Some(journey) = &mut self.journey {
+            journey.flight.turn(leaving);
             return true;
         }
         let mut place = RECT::default();
@@ -574,32 +601,39 @@ impl SettingsWindow {
             {
                 return false;
             }
+            // `let ... else` is for when we can't go on without the value.
+            let Some(clock) = ScreenClock::start(self.window, NEXT_PICTURE) else {
+                return false;
+            };
             let home = POINT {
                 x: place.left,
                 y: place.top,
             };
-            let middle = POINT {
-                x: (place.left + place.right) / 2,
-                y: (place.top + place.bottom) / 2,
-            };
-            let flight = Flight::new(home, middle, self.icon, leaving);
-            self.flight = Some((flight, Instant::now()));
+            let scale = GetDpiForWindow(self.window) as f32 / 96.0;
+            let flight = Flight::new(home, self.way, scale, leaving);
+            self.journey = Some(Journey {
+                flight,
+                last: None,
+                _clock: clock,
+            });
             let_windows_animate(self.window, false);
-            self.follow(&flight);
-            SetTimer(Some(self.window), FLIGHT, 15, None);
+            self.follow(flight.moment());
+            SetTimer(Some(self.window), FLIGHT, FLIGHT_BACKUP, None);
         }
         true
     }
 
     /// The next step of the flight. Returns true if the window has to close now.
     fn fly(&mut self) -> bool {
-        let Some((mut flight, last)) = self.flight else {
-            return false;
+        let Some(journey) = &mut self.journey else {
+            return false; // a message that was still on its way
         };
         let now = Instant::now();
-        let stage = flight.step((now - last).as_secs_f32());
-        self.follow(&flight);
-        self.flight = Some((flight, now));
+        // The first message only starts the clock. By then the window has been drawn.
+        let last = journey.last.replace(now).unwrap_or(now);
+        let stage = journey.flight.step((now - last).as_secs_f32());
+        let moment = journey.flight.moment();
+        self.follow(moment);
         if stage == Stage::Arrived {
             self.land();
         }
@@ -607,8 +641,7 @@ impl SettingsWindow {
     }
 
     /// Puts the window where the flight says it should be.
-    fn follow(&self, flight: &Flight) {
-        let moment = flight.moment();
+    fn follow(&self, moment: Moment) {
         let (x, y) = (moment.place.x, moment.place.y);
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         let _ = unsafe { SetWindowPos(self.window, None, x, y, 0, 0, flags) };
@@ -617,7 +650,7 @@ impl SettingsWindow {
 
     /// Ends the flight. The window stays where it is.
     fn land(&mut self) {
-        if self.flight.take().is_some() {
+        if self.journey.take().is_some() {
             let _ = unsafe { KillTimer(Some(self.window), FLIGHT) };
             set_alpha(self.window, 255);
             let_windows_animate(self.window, true);
@@ -1020,7 +1053,8 @@ extern "system" fn window_procedure(
             with_open(|open| open.animate());
             done
         }
-        WM_TIMER if wparam.0 == FLIGHT => {
+        // `|` is "or", and the `if` belongs to both.
+        NEXT_PICTURE | WM_TIMER if message == NEXT_PICTURE || wparam.0 == FLIGHT => {
             // First finish with the window's data, and only then destroy the window.
             if with_open(|open| open.fly()) == Some(true) {
                 close_and_tell();

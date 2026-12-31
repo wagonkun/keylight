@@ -10,10 +10,11 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 
 - **Follows your typing.** The light goes off a few seconds after your last key press. You choose how long, and how bright.
 - **Fn+Space still works.** Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
-- **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse.
+- **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse. If you switch them all off, KeyLight tells you that nothing wakes the light.
 - **Lives in the tray.** Click its icon to show the settings window, and click anywhere else to put it away. Right-click for Pause and Exit.
 - **Works without a mouse.** Hold Ctrl in the settings window to see which key does what.
-- **Pause from any program.** Switch on the shortcut Ctrl+Alt+K in the settings window, and use it again to resume.
+- **Pause from any program.** Switch on the shortcut Ctrl+Alt+K in the settings window, and use it again to resume. On some keyboards those keys also type a letter; KeyLight warns you first.
+- **Day and night colours.** The window follows Windows' light or dark mode, or stays the way you set it.
 - **Small and quiet.** One small file, very little memory, almost no processor time, and no administrator rights.
 
 ## Space and memory
@@ -48,7 +49,7 @@ KeyLight installs for your account only. To remove it, go to Settings > Apps > I
 
 ## Privacy
 
-KeyLight notices *that* you type, not *what* you type. The keys that light up in its own window are only seen while that window is in front. Nothing about your keys is saved or sent anywhere, and KeyLight never uses the internet.
+KeyLight notices *that* you type, not *what* you type. The keys that light up in its own window are only seen while that window is in front. If you switch on Ctrl+Alt+K, Windows also tells KeyLight when you press exactly those keys. Nothing about your keys is saved or sent anywhere, and KeyLight never uses the internet.
 
 ## Build it yourself
 

@@ -18,6 +18,7 @@ pub mod little_keyboard;
 pub mod logic;
 pub mod notice;
 pub mod restart;
+pub mod screen_clock;
 pub mod settings;
 pub mod settings_window;
 pub mod shortcut;
