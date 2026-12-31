@@ -9,7 +9,7 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 ## What it does
 
 - **Follows your typing.** The light goes off a few seconds after your last key press. You choose how long, and how bright.
-- **Fn+Space still works.** Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
+- **Your laptop's own light key still works** (Fn+Space on a Lenovo, often F7 on an ASUS). Turn the light on or off yourself and KeyLight respects it. After a manual "on", it takes over again once you have stopped typing for a while.
 - **You choose what wakes the light:** the laptop's own keyboard, other keyboards, the touchpad or a mouse. If you switch them all off, KeyLight tells you that nothing wakes the light.
 - **Lives in the tray.** Click its icon to show the settings window, and click anywhere else to put it away. Right-click for Pause and Exit.
 - **Works without a mouse.** Hold Ctrl in the settings window to see which key does what.
@@ -35,9 +35,13 @@ Windows has no general way to control a keyboard light, so every brand needs its
 |---|---|
 | Lenovo LOQ 15APH8 | Works, tested |
 | Other Lenovo laptops with an off / dim / bright white light | May work, not tested |
-| Other brands | Not supported yet |
+| ASUS Vivobook | May work, not tested yet |
+| Other ASUS laptops with an off / low / medium / high light | May work, not tested |
+| ASUS ROG and ProArt P16, and other brands | Not supported yet |
 
 On an unsupported laptop, KeyLight says so and leaves the light alone.
+
+**Do you have an ASUS Vivobook?** The support for it was written without one at hand, so please [tell us](https://github.com/wagonkun/keylight/issues) your model and whether this works: the light comes on when you type, goes off when you stop, and stays the way you set it with the laptop's own key. KeyLight needs the "ASUS System Control Interface" driver, which normally comes with the laptop.
 
 ## Download
 
@@ -72,13 +76,13 @@ cargo run --example preview night
 
 1. Copy `src/light/lenovo.rs` and change what is specific to Lenovo.
 2. Add your file and its `connect` function to `src/light.rs`.
-3. Run `cargo run --example check_light` on that laptop. The light should go dim, bright and off, and then back to how it was.
+3. Run `cargo run --example check_light` on that laptop. The light should go dim, bright and off, and then back to how it was. Then it asks you to press the laptop's own key for the light, to see if KeyLight notices.
 
 Never guess the numbers you send: they go straight to the hardware.
 
 ## Thanks
 
-The codes for Lenovo's driver come from the work of [Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit). KeyLight isn't affiliated with Lenovo.
+The codes for Lenovo's driver come from the work of [Lenovo Legion Toolkit](https://github.com/BartoszCichecki/LenovoLegionToolkit). Those for ASUS come from [G-Helper](https://github.com/seerge/g-helper) and the [Linux](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/x86/asus-wmi.c) kernel. KeyLight isn't affiliated with Lenovo or ASUS.
 
 ## License
 

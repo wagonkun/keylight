@@ -1,7 +1,7 @@
 //! QUESTIONS AND MESSAGES: the small window the installer uses, and every error.
 //!
 //! Windows has ready-made message boxes, but they look like Windows and not like
-//! KeyLight. This one has our logo key at the top, some text, sometimes a few
+//! KeyLight. This one has our logo at the top, some text, sometimes a few
 //! switches, and one or two buttons.
 //!
 //! It is MODAL: the function `ask` only returns once you have answered, like
@@ -34,9 +34,9 @@ const GAP: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mood {
-    /// The logo key is lit.
+    /// Shows our logo.
     Fine,
-    /// The key is dark, with an exclamation mark.
+    /// Shows a dark key with an exclamation mark.
     Problem,
 }
 
@@ -312,8 +312,7 @@ impl Dialog {
             return;
         };
         let painted = canvas.paint(self.window, |target| {
-            self.draw(&Pen::new(target, &self.fonts, &self.look)?);
-            Ok(())
+            self.draw(&Pen::new(target, &self.fonts, &self.look)?)
         });
         self.canvas = Some(canvas);
         if painted == Painted::TryAgain {
@@ -321,8 +320,11 @@ impl Dialog {
         }
     }
 
-    fn draw(&self, pen: &Pen) {
-        pen.logo_key(WIDTH / 2.0, 42.0, self.mood == Mood::Fine);
+    fn draw(&self, pen: &Pen) -> Result<()> {
+        match self.mood {
+            Mood::Fine => pen.logo(WIDTH / 2.0, 32.0)?,
+            Mood::Problem => pen.problem_key(WIDTH / 2.0, 42.0),
+        }
         pen.heading(&self.title, area(MARGIN, 136.0, INNER, 30.0));
         let text = area(MARGIN, TEXT_TOP, INNER, self.layout.text_height);
         pen.paragraph(&self.text, text);
@@ -348,6 +350,7 @@ impl Dialog {
                 pen.ring(rect);
             }
         }
+        Ok(())
     }
 
     fn use_item(&mut self, item: Item) {

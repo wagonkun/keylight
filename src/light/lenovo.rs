@@ -23,7 +23,7 @@
 //! part, so the programmer has to be careful". Only files that talk to Windows
 //! need it. The brain, for example, stays fully checked.
 
-use super::{AnyLight, Light};
+use super::{means_no_such_light, AnyLight, Light};
 use crate::logic::Level;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -32,9 +32,7 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use windows::core::{Error, Result};
-use windows::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, E_FAIL, HANDLE,
-};
+use windows::Win32::Foundation::{E_FAIL, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -123,17 +121,6 @@ impl Lenovo {
 fn has_three_levels(answer: u32) -> bool {
     // `>> 1` drops the lowest bit, which is about something else.
     answer >> 1 == 2
-}
-
-/// Did the driver say "I don't know that question"?
-fn means_no_such_light(error: &Error) -> bool {
-    [
-        ERROR_INVALID_FUNCTION,
-        ERROR_INVALID_PARAMETER,
-        ERROR_NOT_SUPPORTED,
-    ]
-    .iter()
-    .any(|code| error.code() == code.to_hresult())
 }
 
 /// What the driver's answer to `WHAT_IS_SHOWING` means.

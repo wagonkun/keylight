@@ -269,7 +269,7 @@ pub fn ask_to_remove() -> bool {
         &Question {
             mood: Mood::Fine,
             title: "Remove KeyLight?",
-            text: "This also deletes your KeyLight settings. Fn+Space keeps working.",
+            text: "This also deletes your KeyLight settings. Your laptop's own key for the light keeps working.",
             switches: &[],
             buttons: &["Remove", "Keep it"],
         },

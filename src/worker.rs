@@ -8,7 +8,8 @@
 //! a letterbox: anyone holding a `Sender` can drop a message in, and the worker
 //! takes them out of the `Receiver` one at a time. (Python: `queue.Queue`.)
 //!
-//! HOW IT NOTICES Fn+Space: the laptop handles that key by itself and doesn't
+//! HOW IT NOTICES Fn+Space (or whichever key the laptop has for its light): the
+//! laptop handles that key by itself and doesn't
 //! report it as a key press. But the light changes. So the worker looks at the
 //! light 4 times a second. Does it show something else than what we asked for?
 //! Then it was you. This works for every brand of laptop.

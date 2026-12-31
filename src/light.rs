@@ -12,10 +12,14 @@
 //!   2. add a `mod` line for it below
 //!   3. add its `connect` function to `DRIVERS`
 
+mod asus;
 mod lenovo;
 
 use crate::logic::Level;
-use windows::core::Result;
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+};
 
 /// What KeyLight needs from a keyboard light.
 ///
@@ -45,7 +49,7 @@ pub type AnyLight = Box<dyn Light>;
 type Connect = fn() -> Result<Option<AnyLight>>;
 
 /// All the light drivers we have, in the order in which we try them.
-const DRIVERS: &[Connect] = &[lenovo::connect];
+const DRIVERS: &[Connect] = &[lenovo::connect, asus::connect];
 
 /// Finds the light of this PC. `Ok(None)` means that no driver knows it.
 pub fn connect() -> Result<Option<AnyLight>> {
@@ -66,6 +70,18 @@ fn first_that_fits(drivers: &[Connect]) -> Result<Option<AnyLight>> {
         Some(error) => Err(error),
         None => Ok(None),
     }
+}
+
+/// Did a laptop maker's driver say "I don't know that question"? Then this PC doesn't
+/// have the light we asked about. For the light drivers in `src/light`.
+fn means_no_such_light(error: &Error) -> bool {
+    [
+        ERROR_INVALID_FUNCTION,
+        ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED,
+    ]
+    .iter()
+    .any(|code| error.code() == code.to_hresult())
 }
 
 #[cfg(test)]

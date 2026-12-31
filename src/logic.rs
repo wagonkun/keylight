@@ -4,6 +4,9 @@
 //! the app tell the brain what happened ("a key was pressed", "Fn+Space was
 //! pressed", "time has passed"). The brain replies with what to do about it.
 //!
+//! In this code, "Fn+Space" stands for the laptop's own key for the keyboard light. It
+//! is Fn+Space on a Lenovo, and another key on other brands (often F7 on an ASUS).
+//!
 //! Keeping the rules separate like this means we can test them in milliseconds,
 //! without a keyboard and without really waiting 120 seconds.
 //!

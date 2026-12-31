@@ -16,9 +16,10 @@ use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS};
 use crate::theme::{fade, hex, mix, Colour, Theme};
 use windows::core::{w, Result, HSTRING, PCWSTR};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -151,7 +152,7 @@ pub fn shortcut(control: Control) -> char {
         Control::Dim => 'D',
         Control::Bright => 'B',
         Control::TypingTime => 'L',   // Lights out after
-        Control::OverrideTime => 'F', // Fn+Space
+        Control::OverrideTime => 'F', // stay on For
         Control::ThisLaptop => '1',
         Control::OtherKeys => '2',
         Control::Touchpad => '3',
@@ -366,6 +367,10 @@ impl Look {
     }
 }
 
+/// The logo is designed on a grid of 256 by 256. This is how large we draw it: 1 on the
+/// grid becomes 0.4 DIP.
+const LOGO_SCALE: f32 = 0.4;
+
 /// Fonts are slow to look up, so we do that once and keep them.
 pub struct Fonts {
     name: IDWriteTextFormat,
@@ -384,6 +389,7 @@ pub struct Fonts {
     title: IDWriteTextFormat,
     paragraph: IDWriteTextFormat,
     logo: IDWriteTextFormat,
+    logo_problem: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -430,7 +436,8 @@ impl Fonts {
             badge: make(text, 11.0, bold, centre)?,
             title: make(text, 20.0, bold, centre)?,
             paragraph: make(text, 13.5, normal, centre)?,
-            logo: make(text, 36.0, bold, centre)?,
+            logo: make(text, 112.0 * LOGO_SCALE, bold, centre)?,
+            logo_problem: make(text, 36.0, bold, centre)?,
         })
     }
 
@@ -506,7 +513,7 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
     );
     pen.light_strip(
         Control::OverrideTime,
-        "After Fn+Space, stay on for",
+        "If you turn it on yourself, stay on for",
         settings.override_seconds,
         OVERRIDE_LIMITS,
     );
@@ -756,11 +763,11 @@ fn headline(model: &Model) -> (&'static str, String) {
         ),
         Mode::ManualOff => (
             "Staying off",
-            "Until you press Fn+Space or choose Automatic".into(),
+            "Until you turn it on or choose Automatic".into(),
         ),
         Mode::Paused => (
             "Paused",
-            "KeyLight leaves the light as it is. Fn+Space still works.".into(),
+            "KeyLight leaves the light alone. You can still change it.".into(),
         ),
     }
 }
@@ -822,6 +829,46 @@ impl<'a> Pen<'a> {
             self.brush.SetColor(&colour);
             self.target.FillRoundedRectangle(&shape, &self.brush);
         }
+    }
+
+    /// The same shape, with a colour that slowly changes from top to bottom.
+    fn fill_gradient(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        top: Colour,
+        bottom: Colour,
+    ) -> Result<()> {
+        let shape = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // A STOP is a colour at a certain place: 0.0 is the start and 1.0 is the end.
+        let stops = [(0.0, top), (1.0, bottom)]
+            .map(|(position, color)| D2D1_GRADIENT_STOP { position, color });
+        let from_top_to_bottom = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                x: 0.0,
+                y: rect.top,
+            },
+            endPoint: Vector2 {
+                x: 0.0,
+                y: rect.bottom,
+            },
+        };
+        unsafe {
+            let stops = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let brush = self
+                .target
+                .CreateLinearGradientBrush(&from_top_to_bottom, None, &stops)?;
+            self.target.FillRoundedRectangle(&shape, &brush);
+        }
+        Ok(())
     }
 
     fn circle(&self, x: f32, y: f32, radius: f32, colour: Colour) {
@@ -1038,38 +1085,57 @@ impl<'a> Pen<'a> {
         self.text("\u{E8BB}", &self.fonts.small_icon, rect, t.quiet_text);
     }
 
-    /// Our logo: a lit key with a K. When there is a problem, the light is off.
-    pub fn logo_key(&self, middle: f32, top: f32, lit: bool) {
+    /// Our logo, the same picture as the program's icon: a lit key with a K, in a light
+    /// blue base. It is 96 DIPs wide and high.
+    ///
+    /// The sizes and colours are those of the large picture in tools/make_icon.ps1. If
+    /// you change one, change the other as well.
+    pub fn logo(&self, middle: f32, top: f32) -> Result<()> {
+        // From a place on the logo's own grid to a place in the window. The base starts
+        // at 8 on that grid, not at 0.
+        let on_grid = |x: f32, y: f32, width: f32, height: f32| {
+            area(
+                middle + (x - 128.0) * LOGO_SCALE,
+                top + (y - 8.0) * LOGO_SCALE,
+                width * LOGO_SCALE,
+                height * LOGO_SCALE,
+            )
+        };
+        let base = on_grid(8.0, 8.0, 240.0, 240.0);
+        self.fill_gradient(base, 56.0 * LOGO_SCALE, hex(0xB4C2D6), hex(0x93A4BC))?;
+
+        // The light from under the key fades out smoothly: the larger a layer, the
+        // fainter it is. It ends just before the edge of the base.
+        let front = on_grid(46.0, 58.0, 164.0, 156.0);
+        let corner = 38.0 * LOGO_SCALE;
+        for by in (1..=13).rev() {
+            let layer = fade(hex(0xD3E6FF), 0.018 * (14 - by) as f32);
+            self.fill(grow(front, by as f32), corner + by as f32, layer);
+        }
+        self.fill(front, corner, hex(0x7F8CA0));
+        let key = on_grid(46.0, 42.0, 164.0, 148.0);
+        self.fill_gradient(key, corner, hex(0xFFFFFF), hex(0xD3E2F8))?;
+
+        // DirectWrite puts the letter in the middle of this area, or in fact slightly
+        // below it. 114 was measured: it puts the K where it is in the icon.
+        let letter = on_grid(46.0, 42.0, 164.0, 114.0);
+        self.text("K", &self.fonts.logo, letter, hex(0x23262D));
+        let line = on_grid(94.0, 158.0, 68.0, 11.0);
+        self.fill(line, 5.5 * LOGO_SCALE, hex(0x8FB2E6));
+        Ok(())
+    }
+
+    /// Instead of the logo when there is a problem: a key without light.
+    pub fn problem_key(&self, middle: f32, top: f32) {
         let t = &self.theme;
         let rect = area(middle - 38.0, top, 76.0, 68.0);
         let base = D2D_RECT_F {
             bottom: rect.bottom + 7.0,
             ..rect
         };
-        if !lit {
-            self.fill(base, 16.0, t.key_side);
-            self.fill(rect, 16.0, t.key_face);
-            self.text("!", &self.fonts.logo, rect, t.text);
-            return;
-        }
-        // The same colours as in tools/make_icon.ps1.
-        // Its light fades out smoothly: the larger a layer, the fainter it is.
-        for by in (1..=30).rev() {
-            let layer = fade(t.glow, 0.0035 * (31 - by) as f32);
-            self.fill(grow(base, by as f32), 16.0 + by as f32, layer);
-        }
-        self.fill(base, 16.0, hex(0x7F8CA0));
-        self.fill(rect, 16.0, hex(0xF1F6FF));
-        let letter = D2D_RECT_F {
-            bottom: rect.bottom - 10.0,
-            ..rect
-        };
-        self.text("K", &self.fonts.logo, letter, hex(0x23262D));
-        self.fill(
-            area(middle - 15.0, top + 52.0, 30.0, 5.0),
-            2.5,
-            hex(0x8FB2E6),
-        );
+        self.fill(base, 16.0, t.key_side);
+        self.fill(rect, 16.0, t.key_face);
+        self.text("!", &self.fonts.logo_problem, rect, t.text);
     }
 
     /// A slider made of small lights. As many are lit as the value is high.
