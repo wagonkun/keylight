@@ -4,7 +4,7 @@
 
 [package]
 name = "keylight"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 # The "edition" is which set of Rust language rules to use. 2021 is a stable, common choice.
 edition = "2021"
