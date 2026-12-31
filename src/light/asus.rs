@@ -1,7 +1,8 @@
 //! LIGHT DRIVER: ASUS Vivobooks, and other ASUS laptops whose light works the same way.
 //!
-//! NOT TESTED ON A REAL ASUS LAPTOP YET. If you have one, please run
-//! `cargo run --example check_light` and tell us what happened.
+//! TRIED ON ONE ASUS LAPTOP SO FAR, with `cargo run --example check_light`: it could set
+//! and read the light, and it noticed the laptop's own key. If you have an ASUS, please
+//! run it too and tell us what happened.
 //!
 //! HOW IT WORKS. It is the same idea as in lenovo.rs, which explains the words. ASUS
 //! laptops come with a device driver called "ASUS System Control Interface". Its

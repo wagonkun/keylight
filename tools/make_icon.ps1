@@ -25,10 +25,18 @@ public static class Logo {
     else{Letter(g,"K",0x23262D,112,128,k+58);F(g,0x8FB2E6,94,k+112,68,11,5.5f);}
     }
     var S=new Bitmap(size,size);using(var g=Graphics.FromImage(S)){g.InterpolationMode=InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=PixelOffsetMode.HighQuality;g.DrawImage(B,new Rectangle(0,0,size,size),0,0,big,big,GraphicsUnit.Pixel);}B.Dispose();return S;}
+  // The small sizes are stored as plain pixels (a "DIB"), and only the large ones as PNG.
+  // Windows itself reads PNG at every size, but not every program does: Edge's list of
+  // downloads showed a plain icon when the small ones were PNG too.
+  static byte[] Pixels(Bitmap b){int n=b.Width;var m=new System.IO.MemoryStream();var o=new System.IO.BinaryWriter(m);
+    o.Write(40);o.Write(n);o.Write(2*n);o.Write((short)1);o.Write((short)32);for(int i=0;i<6;i++)o.Write(0); // twice the height: picture + mask
+    for(int y=n-1;y>=0;y--)for(int x=0;x<n;x++)o.Write(b.GetPixel(x,y).ToArgb());                           // from the bottom up
+    o.Write(new byte[(n+31)/32*4*n]);return m.ToArray();}                                                   // an empty mask: the pixels know how see-through they are
+  static byte[] Png(Bitmap b){var m=new System.IO.MemoryStream();b.Save(m,System.Drawing.Imaging.ImageFormat.Png);return m.ToArray();}
   // An .ico file is a small table of contents followed by one picture per size.
   public static void Save(string file){int[] sizes={16,20,24,32,40,48,64,128,256};
     using(var o=new System.IO.BinaryWriter(System.IO.File.Create(file))){o.Write((short)0);o.Write((short)1);o.Write((short)sizes.Length);int at=6+16*sizes.Length;var all=new System.Collections.Generic.List<byte[]>();
-      foreach(int s in sizes){var m=new System.IO.MemoryStream();Draw(s).Save(m,System.Drawing.Imaging.ImageFormat.Png);var d=m.ToArray();all.Add(d);
+      foreach(int s in sizes){var d=s<=64?Pixels(Draw(s)):Png(Draw(s));all.Add(d);
         o.Write((byte)(s%256));o.Write((byte)(s%256));o.Write((short)0);o.Write((short)1);o.Write((short)32);o.Write(d.Length);o.Write(at);at+=d.Length;}
       foreach(var d in all)o.Write(d);}}
   public static void Sheet(string file){var b=new Bitmap(700,300);using(var g=Graphics.FromImage(b)){g.Clear(H(0x5B7A99));g.FillRectangle(new SolidBrush(H(0xF3F3F3)),280,0,210,300);g.FillRectangle(new SolidBrush(H(0x202020)),490,0,210,300);

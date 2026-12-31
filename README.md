@@ -21,7 +21,7 @@ A small Windows app that turns your laptop's keyboard light on while you type an
 
 | | KeyLight uses |
 |---|---|
-| Disk space | About 0.6 MB: one file, plus a tiny settings file and shortcuts |
+| Disk space | About 0.7 MB: one file, plus a tiny settings file and shortcuts |
 | Memory, in the tray | Under 1 MB |
 | Memory, with the settings window open | About 10 MB, given back when you close it |
 
@@ -35,13 +35,12 @@ Windows has no general way to control a keyboard light, so every brand needs its
 |---|---|
 | Lenovo LOQ 15APH8 | Works, tested |
 | Other Lenovo laptops with an off / dim / bright white light | May work, not tested |
-| ASUS Vivobook | May work, not tested yet |
-| Other ASUS laptops with an off / low / medium / high light | May work, not tested |
+| ASUS Vivobook and other ASUS laptops with an off / low / medium / high light | Should work: the light test passed on one ASUS laptop |
 | ASUS ROG and ProArt P16, and other brands | Not supported yet |
 
 On an unsupported laptop, KeyLight says so and leaves the light alone.
 
-**Do you have an ASUS Vivobook?** The support for it was written without one at hand, so please [tell us](https://github.com/wagonkun/keylight/issues) your model and whether this works: the light comes on when you type, goes off when you stop, and stays the way you set it with the laptop's own key. KeyLight needs the "ASUS System Control Interface" driver, which normally comes with the laptop.
+**Do you have an ASUS Vivobook?** Only the light test has been done on a real ASUS so far, so please [tell us](https://github.com/wagonkun/keylight/issues) your model and whether this works: the light comes on when you type, goes off when you stop, and stays the way you set it with the laptop's own key. KeyLight needs the "ASUS System Control Interface" driver, which normally comes with the laptop.
 
 ## Download
 
