@@ -203,9 +203,13 @@ pub fn position(lparam: LPARAM) -> POINT {
 /// and an Enter you are still holding would answer a window that has just opened. So
 /// the keys that press something count only once.
 pub fn key_counts(key: VIRTUAL_KEY, lparam: LPARAM) -> bool {
+    !(is_repeat(lparam) && matches!(key, VK_SPACE | VK_RETURN | VK_ESCAPE))
+}
+
+/// Is this `WM_KEYDOWN` message only a repeat, because you are holding the key?
+pub fn is_repeat(lparam: LPARAM) -> bool {
     // One bit of `lparam`, number 30, says that the key was already down.
-    let repeated = lparam.0 >> 30 & 1 != 0;
-    !(repeated && matches!(key, VK_SPACE | VK_RETURN | VK_ESCAPE))
+    lparam.0 >> 30 & 1 != 0
 }
 
 /// The inside of the window, in real pixels. `left` and `top` are always 0.

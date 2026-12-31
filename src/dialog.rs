@@ -111,6 +111,19 @@ impl Layout {
             .collect()
     }
 
+    /// Where the up and down arrows go. The switches are one row, and every button is a
+    /// row of its own.
+    fn up_or_down(&self, from: Option<Item>, down: bool) -> Item {
+        match (from, down) {
+            // Start at the main button, which is also the one that Enter presses.
+            (None, _) | (Some(Item::Switch(_)), true) => Item::Button(0),
+            (Some(Item::Button(0)), false) if self.switches > 0 => Item::Switch(0),
+            (Some(Item::Button(i)), false) if i > 0 => Item::Button(i - 1),
+            (Some(Item::Button(i)), true) if i + 1 < self.buttons => Item::Button(i + 1),
+            (Some(item), _) => item, // there is nothing further
+        }
+    }
+
     fn item_at(&self, x: f32, y: f32) -> Option<Item> {
         let mut all = self.items();
         all.push(Item::Close);
@@ -374,6 +387,10 @@ impl Dialog {
                     self.use_item(item);
                 }
             }
+            VK_UP | VK_DOWN => {
+                self.focus = Some(self.layout.up_or_down(self.focus, key == VK_DOWN));
+                self.redraw();
+            }
             VK_TAB | VK_LEFT | VK_RIGHT => {
                 let items = self.layout.items();
                 let back = key == VK_LEFT || (key == VK_TAB && shift);
@@ -473,6 +490,12 @@ extern "system" fn window_procedure(
         WM_CLOSE => {
             with_open(|open| open.answer = Some(None));
         }
+        // The window is gone, and it wasn't `ask` that closed it: that one first takes the
+        // dialog out of `OPEN`. Windows does this if the owner disappears. Nobody can
+        // answer any more, so stop waiting, or `ask` would never return.
+        WM_DESTROY => {
+            with_open(|open| open.answer = open.answer.or(Some(None)));
+        }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     LRESULT(0)
@@ -505,6 +528,13 @@ mod tests {
         }
         // The main button is above the other one.
         assert!(layout.place(Item::Button(0)).top < layout.place(Item::Button(1)).top);
+        // Up and down follow what you see.
+        let go = |from, down| layout.up_or_down(from, down);
+        assert_eq!(go(None, true), Item::Button(0));
+        assert_eq!(go(Some(Item::Switch(1)), true), Item::Button(0));
+        assert_eq!(go(Some(Item::Button(0)), true), Item::Button(1));
+        assert_eq!(go(Some(Item::Button(1)), true), Item::Button(1));
+        assert_eq!(go(Some(Item::Button(0)), false), Item::Switch(0));
         // Every item can be clicked in its middle.
         for item in items {
             let r = layout.place(item);

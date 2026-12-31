@@ -1,10 +1,9 @@
 //! Shows the settings window with a pretend keyboard light, to try the design.
-//! It never touches the real light, and forgets
-//! your changes when you close it.
+//! It never touches the real light, and forgets your changes when you close it.
 //!
 //! Run it with:  cargo run --example preview
-//! Add words to change how it starts: night, day, bright, off, paused, trouble,
-//! unsupported.
+//! Add words to change how it starts: night, day, bright, off, paused, staying-on,
+//! staying-off, trouble, unsupported. With "tray" it goes away when you click elsewhere.
 //! The word "menu" shows the tray menu instead, and "install", "remove" and
 //! "problem" show those windows. Their buttons do nothing here.
 //! For example:  cargo run --example preview night bright
@@ -42,6 +41,10 @@ fn main() -> windows::core::Result<()> {
     };
     let start_mode = if asked_for("paused") {
         Mode::Paused
+    } else if asked_for("staying-on") {
+        Mode::ManualOn
+    } else if asked_for("staying-off") {
+        Mode::ManualOff
     } else {
         Mode::Automatic
     };
@@ -62,7 +65,7 @@ fn main() -> windows::core::Result<()> {
             Action::Resume => mode.set(Mode::Automatic),
             Action::Change { settings, .. } => brightness.set(settings.brightness),
         }
-        settings_window::show_state(mode.get(), brightness.get(), Contact::Fine);
+        settings_window::show_state(mode.get(), brightness.get(), contact);
     };
 
     unsafe {
@@ -93,11 +96,12 @@ fn main() -> windows::core::Result<()> {
                 .night
                 .unwrap_or_else(settings_window::windows_uses_dark_mode),
             focus: None,
+            shortcuts: false,
         };
         let window = if asked_for("menu") {
             tray_menu::open(700, 700, model, Rc::new(|_| {}))?
         } else {
-            settings_window::open(model, None, Rc::new(on_action))?
+            settings_window::open(model, None, !asked_for("tray"), Rc::new(on_action))?
         };
         let mut message = MSG::default();
         while IsWindow(Some(window)).as_bool() && GetMessageW(&mut message, None, 0, 0).0 > 0 {

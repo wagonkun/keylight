@@ -5,7 +5,7 @@
 //! soon as you click somewhere else. What it looks like is decided in view.rs.
 
 use crate::canvas::{colour_edge, position, style_frame, tidy_memory, to_dips, Canvas, Painted};
-use crate::view::{self, Choice, Fonts, Model, CHOICES};
+use crate::view::{self, Choice, Fonts, Model};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -56,7 +56,7 @@ pub fn open(x: i32, y: i32, model: Model, on_choice: Rc<dyn Fn(Choice)>) -> Resu
         };
         RegisterClassW(&class); // fails harmlessly the second time
 
-        let (left, top, width, height) = fit_on_screen(x, y);
+        let (left, top, width, height) = fit_on_screen(x, y, view::menu_height(&model));
         let window = CreateWindowExW(
             // Always on top, and without a button of its own in the taskbar.
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -97,7 +97,7 @@ fn close() {
 }
 
 /// Position and size in real pixels, so that the whole menu is visible.
-fn fit_on_screen(x: i32, y: i32) -> (i32, i32, i32, i32) {
+fn fit_on_screen(x: i32, y: i32, height: f32) -> (i32, i32, i32, i32) {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -109,7 +109,7 @@ fn fit_on_screen(x: i32, y: i32) -> (i32, i32, i32, i32) {
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
     }
     let pixels = |dips: f32| (dips * dpi as f32 / 96.0).round() as i32;
-    let (width, height) = (pixels(view::MENU_WIDTH), pixels(view::MENU_HEIGHT));
+    let (width, height) = (pixels(view::MENU_WIDTH), pixels(height));
     // The "work area" is the screen without the taskbar. Stay a bit away from it.
     let (area, gap) = (info.rcWork, pixels(8.0));
     // `min` and then `max`: if it doesn't fit, the top left corner wins.
@@ -122,7 +122,6 @@ fn fit_on_screen(x: i32, y: i32) -> (i32, i32, i32, i32) {
 
 impl Menu {
     fn point_at(&mut self, choice: Option<Choice>) {
-        let choice = choice.filter(|&c| view::can_choose(c, self.model.mode));
         if self.pointed_at != choice {
             self.pointed_at = choice;
             self.redraw();
@@ -152,35 +151,26 @@ impl Menu {
             dwHoverTime: 0,
         };
         let _ = unsafe { TrackMouseEvent(&mut request) };
-        self.point_at(view::choice_at(x, y));
+        self.point_at(view::choice_at(&self.model, x, y));
     }
 
-    /// Moves to the next choice that can be used: 1 = down, -1 = up.
+    /// Moves to the next choice: 1 = down, -1 = up.
     fn move_by(&mut self, direction: isize) {
-        let count = CHOICES.len() as isize;
+        let choices = view::choices(&self.model);
+        let count = choices.len() as isize;
+        let now = choices.iter().position(|&c| Some(c) == self.pointed_at);
         // Start just outside the list, so the first step lands on its first item.
         let start = if direction > 0 { -1 } else { count };
-        let mut i = self.pointed_at.map_or(start, |choice| choice as isize);
-        for _ in 0..count {
-            // `rem_euclid` is a remainder that is never negative, like Python's `%`.
-            i = (i + direction).rem_euclid(count);
-            let choice = CHOICES[i as usize];
-            if view::can_choose(choice, self.model.mode) {
-                self.point_at(Some(choice));
-                return;
-            }
-        }
+        let i = now.map_or(start, |i| i as isize) + direction;
+        // `rem_euclid` is a remainder that is never negative, like Python's `%`.
+        self.point_at(Some(choices[i.rem_euclid(count) as usize]));
     }
 }
 
 /// Closes the menu and then reports the choice. In this order, because the
 /// choice may open another window or end the whole program.
 fn choose(choice: Option<Choice>) {
-    let on_choice = with_open(|menu| {
-        choice
-            .filter(|&c| view::can_choose(c, menu.model.mode))
-            .map(|c| (c, menu.on_choice.clone()))
-    });
+    let on_choice = with_open(|menu| choice.map(|c| (c, menu.on_choice.clone())));
     if let Some((choice, on_choice)) = on_choice.flatten() {
         close();
         on_choice(choice);
@@ -208,7 +198,7 @@ extern "system" fn window_procedure(
         // Menus react to both mouse buttons.
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let (x, y) = to_dips(window, view::MENU_WIDTH, position(lparam));
-            choose(view::choice_at(x, y));
+            choose(with_open(|menu| view::choice_at(&menu.model, x, y)).flatten());
         }
         WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
             VK_DOWN => {

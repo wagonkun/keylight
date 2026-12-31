@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, DestroyIcon, FindWindowW, GetSystemMetrics, GetWindowRect, IsWindowVisible, HICON,
-    SM_CXSMICON, WM_APP, WM_CONTEXTMENU,
+    CreateIcon, DestroyIcon, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowRect,
+    IsWindowVisible, HICON, SM_CXSMICON, WM_APP, WM_CONTEXTMENU,
 };
 
 /// The message Windows sends us when you use the icon. Numbers from WM_APP
@@ -45,8 +45,8 @@ impl Tray {
             (Contact::Lost, _) => "KeyLight: can't reach the light",
             (Contact::Unsupported, _) => "KeyLight: this light isn't supported yet",
             (Contact::Fine, Mode::Automatic) => "KeyLight: following your typing",
-            (Contact::Fine, Mode::ManualOn) => "KeyLight: staying on, as you asked",
-            (Contact::Fine, Mode::ManualOff) => "KeyLight: lights out, as you asked",
+            (Contact::Fine, Mode::ManualOn) => "KeyLight: staying on",
+            (Contact::Fine, Mode::ManualOff) => "KeyLight: staying off",
             (Contact::Fine, Mode::Paused) => "KeyLight: paused",
         };
         let new_icon = make_icon(light, mode == Mode::Paused).unwrap_or_default();
@@ -146,6 +146,14 @@ pub fn popup() -> Option<RECT> {
         let open = IsWindowVisible(window).as_bool();
         (open && GetWindowRect(window, &mut place).is_ok()).then_some(place)
     })
+}
+
+/// Is this window the taskbar, on any screen, or is its pop-up with hidden icons open?
+pub fn is_taskbar(window: HWND) -> bool {
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(window, &mut name) } as usize;
+    let name = String::from_utf16_lossy(&name[..length]);
+    popup().is_some() || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
 
 /// Works out what a WM_TRAY message means. `None` = nothing we care about.
@@ -262,6 +270,16 @@ mod tests {
         let expected = TrayEvent::Menu { x: -300, y: 1040 };
         assert_eq!(decode(spot, menu), Some(expected));
         assert_eq!(decode(WPARAM(0), LPARAM(0x200)), None); // just a mouse move
+    }
+
+    #[test]
+    fn the_taskbar_is_recognised() {
+        // Every PC with a desktop has one. If there is none, there is nothing to check.
+        if let Ok(taskbar) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
+            assert!(is_taskbar(taskbar));
+        }
+        // Unless the pop-up happens to be open right now, no window means no taskbar.
+        assert_eq!(is_taskbar(HWND::default()), popup().is_some());
     }
 
     #[test]

@@ -139,7 +139,7 @@ pub fn run(show_settings: bool) -> Result<()> {
         app.send(Event::OurTurn(we_have_the_screen()));
         app.show_state();
         if show_settings {
-            app.open_settings();
+            app.open_settings(true);
         }
     });
 
@@ -258,7 +258,7 @@ extern "system" fn window_procedure(
         WM_INPUT => with_app(|app| app.on_input(lparam)),
         WM_NEWS => with_app(App::read_news),
         WM_TRAY => with_app(|app| app.on_tray(wparam, lparam)),
-        WM_OPEN_SETTINGS => with_app(App::open_settings),
+        WM_OPEN_SETTINGS => with_app(|app| app.open_settings(true)),
         WM_TIMER if wparam.0 == TRAY_RETRY => with_app(App::show_state),
         // The laptop may be going to sleep, or may just have woken up.
         WM_POWERBROADCAST => match screen_is_on(wparam, lparam) {
@@ -396,16 +396,16 @@ impl App {
         if settings_window::is_in_sight() {
             settings_window::close();
         } else {
-            self.open_settings();
+            self.open_settings(false);
         }
     }
 
     /// You chose something from the tray menu.
     fn on_choice(&self, choice: Choice) {
         match choice {
-            Choice::Pause => self.send(Event::Pause),
-            Choice::Resume => self.send(Event::ResumeAutomatic),
-            Choice::Settings => self.open_settings(),
+            Choice::Pause => self.pause(),
+            Choice::Resume => self.resume(),
+            Choice::Settings => self.open_settings(false),
             Choice::Exit => {
                 let _ = unsafe { DestroyWindow(self.window) };
             }
@@ -424,20 +424,40 @@ impl App {
                 .night
                 .unwrap_or_else(settings_window::windows_uses_dark_mode),
             focus: None,
+            shortcuts: false,
         }
     }
 
-    fn open_settings(&self) {
+    fn pause(&self) {
+        self.send(Event::Pause);
+        self.expect(Mode::Paused);
+    }
+
+    fn resume(&self) {
+        self.send(Event::ResumeAutomatic);
+        self.expect(Mode::Automatic);
+    }
+
+    /// Shows the mode you just chose, without waiting for the worker to confirm it.
+    /// While it can't reach the light, that could take a while, and it would look as if
+    /// your click did nothing.
+    fn expect(&self, mode: Mode) {
+        self.mode.set(mode);
+        self.show_state();
+    }
+
+    /// `stays`: see `settings_window::open`. A window you open from the tray doesn't.
+    fn open_settings(&self, stays: bool) {
         // The window calls this closure when you change something.
         let on_action = Rc::new(|action| with_app(|app| app.on_action(action)));
-        let _ = settings_window::open(self.model(), self.tray.place(), on_action);
+        let _ = settings_window::open(self.model(), self.tray.place(), stays, on_action);
     }
 
     /// You did something in the settings window.
     fn on_action(&self, action: Action) {
         match action {
-            Action::Pause => self.send(Event::Pause),
-            Action::Resume => self.send(Event::ResumeAutomatic),
+            Action::Pause => self.pause(),
+            Action::Resume => self.resume(),
             Action::Change { settings, finished } => {
                 let old = self.settings.replace(settings);
                 if old.rules() != settings.rules() {

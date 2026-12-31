@@ -72,7 +72,7 @@ pub const ROWS: [Row; 5] = [
             0x1D,
             EXTENDED | 0x5B,
             0x38,
-            0x39,
+            SPACE_BAR,
             EXTENDED | 0x38,
             EXTENDED | 0x5D,
             EXTENDED | 0x1D,
@@ -82,6 +82,7 @@ pub const ROWS: [Row; 5] = [
 
 const LEFT_SHIFT: u16 = 0x2A;
 const RIGHT_SHIFT: u16 = 0x36;
+const SPACE_BAR: u16 = 0x39;
 
 /// How many keys there are in total.
 pub const KEYS: usize = 56;
@@ -137,6 +138,17 @@ pub fn scan_code(lparam: isize) -> u16 {
     }
 }
 
+/// Where is the key with this letter or number on it? A space means the space bar.
+pub fn place_of_letter(letter: char) -> Option<usize> {
+    if letter == ' ' {
+        return place_of(SPACE_BAR);
+    }
+    // The letters of all the rows one after the other, as in `place_of`.
+    ROWS.iter()
+        .flat_map(|row| row.letters.chars())
+        .position(|l| l == letter)
+}
+
 /// Where is this key on the little keyboard, counting from the top left?
 fn place_of(code: u16) -> Option<usize> {
     // `flat_map` puts the codes of all the rows one after the other.
@@ -173,6 +185,14 @@ mod tests {
         assert!(!held.release(q));
         assert_eq!(held, Held::NONE);
         assert_eq!(held.press(0x3B), None); // F1 isn't on the little keyboard
+    }
+
+    #[test]
+    fn letters_and_scan_codes_agree() {
+        for (letter, code) in [('Q', 0x10), ('P', 0x19), ('1', 0x02), (' ', 0x39)] {
+            assert_eq!(place_of_letter(letter), place_of(code));
+        }
+        assert_eq!(place_of_letter('?'), None);
     }
 
     #[test]

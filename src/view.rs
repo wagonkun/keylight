@@ -10,7 +10,7 @@
 //! All sizes are in DIPs (device-independent pixels). On a screen set to 150 %,
 //! Direct2D turns one DIP into 1.5 real pixels, so everything stays sharp.
 
-use crate::little_keyboard::{Held, KEYS, ROWS};
+use crate::little_keyboard::{place_of_letter, Held, KEYS, ROWS};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS};
 use crate::theme::{fade, hex, mix, Colour, Theme};
@@ -31,7 +31,7 @@ use windows_numerics::Vector2;
 
 /// The size of the window.
 pub const WIDTH: f32 = 460.0;
-pub const HEIGHT: f32 = 664.0;
+pub const HEIGHT: f32 = 718.0;
 /// The strip at the top that you can drag the window by.
 pub const TITLE_BAR: f32 = 48.0;
 
@@ -43,13 +43,17 @@ const RIGHT: f32 = WIDTH - 28.0;
 const FULL: f32 = RIGHT - LEFT;
 /// How far a key sticks up above its base.
 const KEY_DEPTH: f32 = 4.0;
+/// How far settings fade while they have no effect. More would look clearer, but then
+/// the text would be hard to read.
+const ASLEEP: f32 = 0.35;
 /// How many lights a slider has.
 const LAMPS: usize = 40;
 
 /// Everything in the window that you can click or reach with the Tab key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
-    Pause,
+    Automatic,
+    Paused,
     Dim,
     Bright,
     TypingTime,
@@ -65,8 +69,9 @@ pub enum Control {
 }
 
 /// All controls, in the order the Tab key visits them.
-pub const CONTROLS: [Control; 13] = [
-    Control::Pause,
+pub const CONTROLS: [Control; 14] = [
+    Control::Automatic,
+    Control::Paused,
     Control::Dim,
     Control::Bright,
     Control::TypingTime,
@@ -81,24 +86,103 @@ pub const CONTROLS: [Control; 13] = [
     Control::Close,
 ];
 
+/// The same controls the way you see them, row by row, for the arrow keys.
+const GRID: [&[Control]; 7] = [
+    &[Control::DayNight, Control::Minimise, Control::Close],
+    &[Control::Automatic, Control::Paused],
+    &[Control::Dim, Control::Bright],
+    &[Control::TypingTime],
+    &[Control::OverrideTime],
+    &[
+        Control::ThisLaptop,
+        Control::OtherKeys,
+        Control::Touchpad,
+        Control::Mouse,
+    ],
+    &[Control::StartWithWindows],
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Which control is next to this one? `None` = nothing further in that direction.
+pub fn neighbour(from: Control, towards: Direction) -> Option<Control> {
+    // Find the row, and the place in that row.
+    let (row, column) = GRID.iter().enumerate().find_map(|(row, controls)| {
+        let column = controls.iter().position(|&c| c == from)?;
+        Some((row, column))
+    })?;
+    // `checked_sub` gives `None` instead of going below zero.
+    let row = match towards {
+        Direction::Left => return GRID[row].get(column.checked_sub(1)?).copied(),
+        Direction::Right => return GRID[row].get(column + 1).copied(),
+        Direction::Up => row.checked_sub(1)?,
+        Direction::Down => row + 1,
+    };
+    // Up or down: take the one whose left side is closest to ours.
+    let distance = |c: &Control| (place(*c).left - place(from).left).abs();
+    GRID.get(row)?
+        .iter()
+        .copied()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+}
+
+/// The key that works a control while you hold Ctrl. (A space is the space bar.)
+///
+/// Why not without Ctrl? Because people type in this window just to see the little
+/// keyboard light up, and that mustn't change their settings.
+pub fn shortcut(control: Control) -> char {
+    match control {
+        Control::Automatic => 'A',
+        Control::Paused => 'P',
+        Control::Dim => 'D',
+        Control::Bright => 'B',
+        Control::TypingTime => 'L',   // Lights out after
+        Control::OverrideTime => 'F', // Fn+Space
+        Control::ThisLaptop => '1',
+        Control::OtherKeys => '2',
+        Control::Touchpad => '3',
+        Control::Mouse => '4',
+        Control::StartWithWindows => ' ',
+        Control::DayNight => 'N',
+        Control::Minimise => 'M',
+        Control::Close => 'W', // as in most programs
+    }
+}
+
+/// Which control does this key work, together with Ctrl?
+pub fn control_for(letter: char) -> Option<Control> {
+    CONTROLS.into_iter().find(|&c| shortcut(c) == letter)
+}
+
+pub fn is_slider(control: Control) -> bool {
+    matches!(control, Control::TypingTime | Control::OverrideTime)
+}
+
 /// Where a control is. Drawing and clicking both use this, so they always agree.
 pub fn place(control: Control) -> D2D_RECT_F {
     let source_width = (FULL - 3.0 * 12.0) / 4.0;
-    let source = |i: f32| area(LEFT + (source_width + 12.0) * i, 512.0, source_width, 70.0);
+    let source = |i: f32| area(LEFT + (source_width + 12.0) * i, 552.0, source_width, 70.0);
     match control {
         Control::DayNight => area(RIGHT - 128.0, 14.0, 56.0, 26.0),
         Control::Minimise => area(RIGHT - 54.0, 13.0, 28.0, 28.0),
         Control::Close => area(RIGHT - 20.0, 13.0, 28.0, 28.0),
-        Control::Pause => area(RIGHT - 84.0, 240.0, 84.0, 38.0),
-        Control::Dim => area(RIGHT - 180.0, 304.0, 84.0, 38.0),
-        Control::Bright => area(RIGHT - 84.0, 304.0, 84.0, 38.0),
-        Control::TypingTime => area(LEFT, 386.0, FULL, 24.0),
-        Control::OverrideTime => area(LEFT, 446.0, FULL, 24.0),
+        Control::Automatic => area(RIGHT - 180.0, 292.0, 84.0, 38.0),
+        Control::Paused => area(RIGHT - 84.0, 292.0, 84.0, 38.0),
+        Control::Dim => area(RIGHT - 180.0, 346.0, 84.0, 38.0),
+        Control::Bright => area(RIGHT - 84.0, 346.0, 84.0, 38.0),
+        Control::TypingTime => area(LEFT, 426.0, FULL, 24.0),
+        Control::OverrideTime => area(LEFT, 486.0, FULL, 24.0),
         Control::ThisLaptop => source(0.0),
         Control::OtherKeys => source(1.0),
         Control::Touchpad => source(2.0),
         Control::Mouse => source(3.0),
-        Control::StartWithWindows => area(LEFT, 602.0, FULL, 38.0),
+        Control::StartWithWindows => area(LEFT, 642.0, FULL, 38.0),
     }
 }
 
@@ -129,13 +213,29 @@ pub struct Model {
     pub night: bool,
     /// The control the Tab key is on, once you have used the keyboard.
     pub focus: Option<Control>,
+    /// Are you holding Ctrl? Then the window shows which key does what.
+    pub shortcuts: bool,
 }
 
 impl Model {
+    /// Pausing makes no sense if KeyLight can't control the light in the first place.
+    pub fn can_use(&self, control: Control) -> bool {
+        let is_mode = matches!(control, Control::Automatic | Control::Paused);
+        !(is_mode && self.contact == Contact::Unsupported)
+    }
+
+    /// Do the settings for the light have no effect at the moment?
+    fn is_asleep(&self) -> bool {
+        self.mode == Mode::Paused || self.contact == Contact::Unsupported
+    }
+
     /// Is this control switched on, and should it be lit?
     fn is_on(&self, control: Control) -> bool {
         let settings = &self.settings;
         match control {
+            // After Fn+Space neither is lit: then you are in charge for a while.
+            Control::Automatic => self.mode == Mode::Automatic && self.can_use(control),
+            Control::Paused => self.mode == Mode::Paused && self.can_use(control),
             Control::Dim => settings.brightness == Level::Dim,
             Control::Bright => settings.brightness == Level::Bright,
             Control::ThisLaptop => settings.sources.built_in_keyboard,
@@ -154,6 +254,10 @@ impl Model {
 pub struct Look {
     night: f32,
     glow: f32,
+    /// How far the settings that have no effect now have faded.
+    asleep: f32,
+    /// How visible the shortcuts are.
+    shortcuts: f32,
     // One number per control, in the order of the `Control` enum.
     on: [f32; CONTROLS.len()],
     hover: [f32; CONTROLS.len()],
@@ -179,6 +283,8 @@ impl Look {
                 Level::Dim => 0.5,
                 Level::Bright => 1.0,
             },
+            asleep: f32::from(model.is_asleep()),
+            shortcuts: f32::from(model.shortcuts),
             on: CONTROLS.map(|c| f32::from(model.is_on(c))),
             hover: CONTROLS.map(|c| f32::from(hover == Some(c))),
             press: CONTROLS.map(|c| f32::from(press == Some(c))),
@@ -191,6 +297,8 @@ impl Look {
         Look {
             night: f32::from(night),
             glow: 1.0,
+            asleep: 0.0,
+            shortcuts: 0.0,
             on: [0.0; CONTROLS.len()],
             hover: [0.0; CONTROLS.len()],
             press: [0.0; CONTROLS.len()],
@@ -210,6 +318,8 @@ impl Look {
         };
         approach(&mut self.night, goal.night, part(9.0));
         approach(&mut self.glow, goal.glow, part(12.0));
+        approach(&mut self.asleep, goal.asleep, part(12.0));
+        approach(&mut self.shortcuts, goal.shortcuts, part(24.0));
         for i in 0..CONTROLS.len() {
             approach(&mut self.on[i], goal.on[i], part(18.0));
             approach(&mut self.hover[i], goal.hover[i], part(20.0));
@@ -247,7 +357,7 @@ pub struct Fonts {
     icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
     menu_icon: IDWriteTextFormat,
-    menu_status: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
     title: IDWriteTextFormat,
     paragraph: IDWriteTextFormat,
     logo: IDWriteTextFormat,
@@ -293,7 +403,7 @@ impl Fonts {
             icon: make(icons, 20.0, normal, centre)?,
             small_icon: make(icons, 11.0, normal, centre)?,
             menu_icon: make(icons, 12.0, normal, centre)?,
-            menu_status: make(text, 11.5, normal, left)?,
+            badge: make(text, 11.0, bold, centre)?,
             title: make(text, 20.0, bold, centre)?,
             paragraph: make(text, 13.5, normal, centre)?,
             logo: make(text, 36.0, bold, centre)?,
@@ -345,22 +455,21 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
     let (headline, detail) = headline(model);
     let text = pen.theme.text;
     let quiet = pen.theme.quiet_text;
-    pen.text(
-        headline,
-        &fonts.status,
-        area(LEFT, 236.0, 300.0, 28.0),
-        text,
-    );
-    pen.text(detail, &fonts.small, area(LEFT, 264.0, 300.0, 20.0), quiet);
-    let action = if model.mode == Mode::Automatic {
-        "Pause"
-    } else {
-        "Resume"
-    };
-    pen.key_with_text(Control::Pause, action);
+    pen.text(headline, &fonts.status, area(LEFT, 232.0, FULL, 28.0), text);
+    pen.text(&detail, &fonts.small, area(LEFT, 260.0, FULL, 20.0), quiet);
+    // Two keys, of which the lit one says what KeyLight is doing NOW. (This used to be
+    // one button that said what you COULD do, which is easy to read the wrong way.)
+    pen.text("Mode", &fonts.label, area(LEFT, 294.0, 150.0, 38.0), text);
+    pen.key_with_text(Control::Automatic, "Automatic");
+    pen.key_with_text(Control::Paused, "Paused");
 
     // --- Brightness ---
-    pen.text("Glow", &fonts.label, area(LEFT, 306.0, 150.0, 38.0), text);
+    pen.text(
+        "Brightness",
+        &fonts.label,
+        area(LEFT, 348.0, 150.0, 38.0),
+        text,
+    );
     pen.key_with_text(Control::Dim, "Dim");
     pen.key_with_text(Control::Bright, "Bright");
 
@@ -373,7 +482,7 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
     );
     pen.light_strip(
         Control::OverrideTime,
-        "After Fn+Space, wait",
+        "After Fn+Space, stay on for",
         settings.override_seconds,
         OVERRIDE_LIMITS,
     );
@@ -382,13 +491,22 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
     pen.text(
         "Wakes up for",
         &fonts.label,
-        area(LEFT, 484.0, 200.0, 20.0),
+        area(LEFT, 524.0, 200.0, 20.0),
         text,
     );
     pen.key_with_icon(Control::ThisLaptop, "\u{E7F8}", "This laptop");
-    pen.key_with_icon(Control::OtherKeys, "\u{E765}", "Other keys");
+    pen.key_with_icon(Control::OtherKeys, "\u{E765}", "External");
     pen.key_with_icon(Control::Touchpad, "\u{EFA5}", "Touchpad");
     pen.key_with_icon(Control::Mouse, "\u{E962}", "Mouse");
+
+    // Everything up to here fades if it has no effect now. You can still change it.
+    let first = if model.contact == Contact::Unsupported {
+        Control::Automatic // then the mode doesn't matter either
+    } else {
+        Control::Dim
+    };
+    let (from, to) = (place(first).top - 6.0, place(Control::Mouse).bottom + 12.0);
+    pen.fade_out(area(0.0, from, WIDTH, to - from));
 
     // --- The space bar ---
     let (top, _) = pen.key_with_text(Control::StartWithWindows, "Start with Windows");
@@ -397,9 +515,16 @@ pub fn draw(target: &ID2D1RenderTarget, fonts: &Fonts, model: &Model, look: &Loo
         (top.top + top.bottom) / 2.0,
         Control::StartWithWindows,
     );
+    let line = area(LEFT, 691.0, FULL, 18.0);
+    pen.text("Hold Ctrl for shortcuts", &fonts.small_key, line, quiet);
 
     if let Some(control) = model.focus {
         pen.focus_ring(control);
+    }
+    if look.shortcuts > 0.0 {
+        for control in CONTROLS.into_iter().filter(|&c| model.can_use(c)) {
+            pen.shortcut_badge(control);
+        }
     }
     Ok(())
 }
@@ -415,36 +540,41 @@ pub enum Choice {
     Exit,
 }
 
-pub const CHOICES: [Choice; 4] = [
-    Choice::Pause,
-    Choice::Resume,
-    Choice::Settings,
-    Choice::Exit,
-];
-
-pub const MENU_WIDTH: f32 = 176.0;
-pub const MENU_HEIGHT: f32 = 150.0;
-
-/// Some choices make no sense at the moment. They are shown faintly instead of
-/// being left out, so the others never change places.
-pub fn can_choose(choice: Choice, mode: Mode) -> bool {
-    match choice {
-        Choice::Pause => mode != Mode::Paused,
-        Choice::Resume => mode != Mode::Automatic,
-        Choice::Settings | Choice::Exit => true,
+/// The choices that make sense at the moment, from top to bottom. The menu opens
+/// upwards, so "Settings" and "Exit" are always in the same place.
+///
+/// `&'static` means that the list is part of the program itself, so it always exists.
+pub fn choices(model: &Model) -> &'static [Choice] {
+    match (model.contact, model.mode) {
+        (Contact::Unsupported, _) => &[Choice::Settings, Choice::Exit],
+        (_, Mode::Automatic) => &[Choice::Pause, Choice::Settings, Choice::Exit],
+        (_, Mode::Paused) => &[Choice::Resume, Choice::Settings, Choice::Exit],
+        // After Fn+Space you can go either way.
+        (_, Mode::ManualOn | Mode::ManualOff) => &[
+            Choice::Resume,
+            Choice::Pause,
+            Choice::Settings,
+            Choice::Exit,
+        ],
     }
 }
 
-fn place_choice(choice: Choice) -> D2D_RECT_F {
-    let row = choice as usize as f32;
-    area(6.0, 30.0 + 29.0 * row, MENU_WIDTH - 12.0, 26.0)
+pub const MENU_WIDTH: f32 = 176.0;
+
+pub fn menu_height(model: &Model) -> f32 {
+    34.0 + 29.0 * choices(model).len() as f32
 }
 
-pub fn choice_at(x: f32, y: f32) -> Option<Choice> {
-    CHOICES.into_iter().find(|&choice| {
-        let r = place_choice(choice);
+fn place_choice(row: usize) -> D2D_RECT_F {
+    area(6.0, 30.0 + 29.0 * row as f32, MENU_WIDTH - 12.0, 26.0)
+}
+
+pub fn choice_at(model: &Model, x: f32, y: f32) -> Option<Choice> {
+    let row = (0..choices(model).len()).find(|&row| {
+        let r = place_choice(row);
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    })
+    })?;
+    Some(choices(model)[row])
 }
 
 /// Draws the tray menu. The choice you point at becomes a lit key.
@@ -462,19 +592,18 @@ pub fn draw_menu(
     pen.lamp(17.0, 17.0);
     let (headline, _) = headline(model);
     let line = area(32.0, 7.0, MENU_WIDTH - 36.0, 20.0);
-    pen.text(headline, &fonts.menu_status, line, t.quiet_text);
+    pen.text(headline, &fonts.small, line, t.quiet_text);
 
-    for choice in CHOICES {
+    for (row, &choice) in choices(model).iter().enumerate() {
         let (icon, label) = match choice {
             Choice::Pause => ("\u{E769}", "Pause"),
-            Choice::Resume => ("\u{E768}", "Resume automatic"),
+            Choice::Resume if model.mode == Mode::Paused => ("\u{E768}", "Resume"),
+            Choice::Resume => ("\u{E768}", "Back to automatic"),
             Choice::Settings => ("\u{E713}", "Settings"),
             Choice::Exit => ("\u{E7E8}", "Exit"),
         };
-        let rect = place_choice(choice);
-        let ink = if !can_choose(choice, model.mode) {
-            fade(t.quiet_text, 0.45)
-        } else if pointed_at == Some(choice) {
+        let rect = place_choice(row);
+        let ink = if pointed_at == Some(choice) {
             let side = D2D_RECT_F {
                 bottom: rect.bottom + 2.0,
                 ..rect
@@ -494,17 +623,41 @@ pub fn draw_menu(
 }
 
 /// Says in words what KeyLight is doing: a short line and some detail.
-fn headline(model: &Model) -> (&'static str, &'static str) {
+fn headline(model: &Model) -> (&'static str, String) {
+    // `into` turns fixed text into a `String`, which is text we can also build.
     match model.contact {
         Contact::Fine => {} // then the mode is what matters; see below
-        Contact::Lost => return ("Can't reach the light", "Trying again every 2 seconds"),
-        Contact::Unsupported => return ("Not supported yet", "KeyLight doesn't know this light"),
+        Contact::Lost => {
+            return (
+                "Can't reach the light",
+                "Trying again every 2 seconds".into(),
+            )
+        }
+        Contact::Unsupported => {
+            let detail = "KeyLight can't control this laptop's light";
+            return ("Not supported yet", detail.into());
+        }
     }
+    let typing = spoken_time(model.settings.typing_seconds);
+    let longer = spoken_time(model.settings.override_seconds);
     match model.mode {
-        Mode::Automatic => ("Following your typing", "Automatic"),
-        Mode::ManualOn => ("Staying on, as you asked", "Switched on by you"),
-        Mode::ManualOff => ("Lights out, as you asked", "Switched off by you"),
-        Mode::Paused => ("Taking a break", "The light is all yours"),
+        Mode::Automatic => (
+            "Following your typing",
+            format!("The light goes off {typing} after you stop"),
+        ),
+        // Not "as you asked": the light may also have been on when KeyLight started.
+        Mode::ManualOn => (
+            "Staying on",
+            format!("Automatic again after {longer} without typing"),
+        ),
+        Mode::ManualOff => (
+            "Staying off",
+            "Until you press Fn+Space or choose Automatic".into(),
+        ),
+        Mode::Paused => (
+            "Paused",
+            "KeyLight leaves the light as it is. Fn+Space still works.".into(),
+        ),
     }
 }
 
@@ -675,12 +828,48 @@ impl<'a> Pen<'a> {
     /// Shows where the keyboard focus is.
     fn focus_ring(&self, control: Control) {
         let mut rect = place(control);
-        // Sliders have text right above them, so their ring stays tight.
-        if !matches!(control, Control::TypingTime | Control::OverrideTime) {
+        if is_slider(control) {
+            // Sliders have text right above them, so their ring only gets wider.
+            rect.left -= 7.0;
+            rect.right += 7.0;
+        } else {
             rect.bottom += KEY_DEPTH;
             rect = grow(rect, 4.0);
         }
         self.outline(rect);
+    }
+
+    /// Lets a part of the window fade into the background, by laying a see-through
+    /// sheet in the background colour over it.
+    fn fade_out(&self, rect: D2D_RECT_F) {
+        let sheet = fade(self.theme.background, ASLEEP * self.look.asleep);
+        self.fill(rect, 0.0, sheet);
+    }
+
+    /// A tiny key at the corner of a control. It shows the shortcut for it.
+    fn shortcut_badge(&self, control: Control) {
+        let t = &self.theme;
+        let visible = self.look.shortcuts;
+        let r = place(control);
+        let (label, width) = match shortcut(control) {
+            ' ' => ("Space".to_string(), 38.0),
+            letter => (letter.to_string(), 17.0),
+        };
+        let cap = if is_slider(control) {
+            // There is text above a slider, so go next to it.
+            area(r.left - 23.0, r.top + 3.0, width, 16.0)
+        } else {
+            area(r.left - 6.0, r.top - 7.0, width, 16.0)
+        };
+        let base = D2D_RECT_F {
+            bottom: cap.bottom + 2.0,
+            ..cap
+        };
+        // A rim in the background colour, so that it stands out on a lit key too.
+        self.fill(grow(base, 2.0), 6.0, fade(t.background, visible));
+        self.fill(base, 4.5, fade(t.lit_side, visible));
+        self.fill(cap, 4.5, fade(t.lit_face, visible));
+        self.text(&label, &self.fonts.badge, cap, fade(t.lit_text, visible));
     }
 
     fn outline(&self, rect: D2D_RECT_F) {
@@ -879,26 +1068,34 @@ impl<'a> Pen<'a> {
             let ky = y + PAD + UNIT * row as f32;
             area(kx, ky, width * UNIT - 3.0, UNIT - 3.0)
         };
+        // While you hold Ctrl, the keys with a shortcut are lit.
+        let mut shortcuts = [0.0; KEYS];
+        for control in CONTROLS {
+            if let Some(place) = place_of_letter(shortcut(control)) {
+                shortcuts[place] = self.look.shortcuts;
+            }
+        }
         // Go over the keys twice: first the light around the ones you are typing,
         // then the keys. Otherwise that light would cover their neighbours.
         for only_halos in [true, false] {
-            let mut typed = self.look.typed.iter();
+            let mut typed = self.look.typed.iter().zip(&shortcuts);
             for (i, row) in ROWS.iter().enumerate() {
                 let mut kx = x + PAD + 1.5;
                 // `zip` walks through several lists side by side, as in Python.
-                for ((width, letter), &lit) in
+                for ((width, letter), (&typed, &shortcut)) in
                     row.widths.iter().zip(row.letters.chars()).zip(&mut typed)
                 {
                     let mut rect = place_of(kx, i, *width);
                     kx += width * UNIT;
                     if only_halos {
-                        if lit > 0.0 {
-                            self.halo(rect, 4.5, 6, 0.9 * lit);
+                        if typed > 0.0 {
+                            self.halo(rect, 4.5, 6, 0.9 * typed);
                         }
                         continue;
                     }
-                    rect.top += lit; // a key you press goes down a little
-                    rect.bottom += lit;
+                    rect.top += typed; // a key you press goes down a little
+                    rect.bottom += typed;
+                    let lit = typed.max(shortcut);
                     self.fill(rect, 4.5, mix(face, t.lit_face, lit));
                     if letter != '_' {
                         let ink = mix(ink, t.lit_text, lit);
@@ -913,6 +1110,18 @@ impl<'a> Pen<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model(mode: Mode) -> Model {
+        Model {
+            settings: Settings::default(),
+            mode,
+            light: Level::Off,
+            contact: Contact::Fine,
+            night: false,
+            focus: None,
+            shortcuts: false,
+        }
+    }
 
     #[test]
     fn times_read_naturally() {
@@ -948,16 +1157,11 @@ mod tests {
 
     #[test]
     fn animations_reach_their_goal() {
-        let mut model = Model {
-            settings: Settings::default(),
-            mode: Mode::Automatic,
-            light: Level::Off,
-            contact: Contact::Fine,
-            night: false,
-            focus: None,
-        };
+        let mut model = model(Mode::Automatic);
         let mut look = Look::goal(&model, None, None, &Held::NONE);
         model.night = true;
+        model.mode = Mode::Paused;
+        model.shortcuts = true;
         model.light = Level::Bright;
         let goal = Look::goal(&model, Some(Control::Mouse), None, &Held::NONE);
         let mut steps = 0;
@@ -970,13 +1174,96 @@ mod tests {
 
     #[test]
     fn the_menu_offers_only_what_makes_sense() {
-        assert!(can_choose(Choice::Pause, Mode::Automatic));
-        assert!(!can_choose(Choice::Resume, Mode::Automatic));
-        assert!(!can_choose(Choice::Pause, Mode::Paused));
-        assert!(can_choose(Choice::Resume, Mode::ManualOff));
-        assert_eq!(choice_at(100.0, 40.0), Some(Choice::Pause));
-        assert_eq!(choice_at(100.0, 15.0), None);
-        // The last choice must fit inside the menu.
-        assert!(place_choice(Choice::Exit).bottom + 3.0 < MENU_HEIGHT);
+        let mut model = model(Mode::Automatic);
+        assert_eq!(choice_at(&model, 100.0, 40.0), Some(Choice::Pause));
+        assert_eq!(choice_at(&model, 100.0, 15.0), None);
+        model.mode = Mode::Paused;
+        assert_eq!(choice_at(&model, 100.0, 40.0), Some(Choice::Resume));
+        assert!(!choices(&model).contains(&Choice::Pause));
+        model.mode = Mode::ManualOff;
+        assert!(choices(&model).contains(&Choice::Pause));
+        assert!(choices(&model).contains(&Choice::Resume));
+        // The last choice must fit inside the menu, however many there are.
+        for contact in [Contact::Fine, Contact::Unsupported] {
+            model.contact = contact;
+            let last = place_choice(choices(&model).len() - 1);
+            assert!(last.bottom + 3.0 < menu_height(&model));
+        }
+    }
+
+    #[test]
+    fn the_lit_key_says_what_keylight_is_doing() {
+        let lit = |model: &Model| [Control::Automatic, Control::Paused].map(|c| model.is_on(c));
+        assert_eq!(lit(&model(Mode::Automatic)), [true, false]);
+        assert_eq!(lit(&model(Mode::Paused)), [false, true]);
+        assert_eq!(lit(&model(Mode::ManualOn)), [false, false]);
+        assert_eq!(lit(&model(Mode::ManualOff)), [false, false]);
+        // On a laptop we can't control, there is nothing to choose.
+        let mut model = model(Mode::Paused);
+        model.contact = Contact::Unsupported;
+        assert_eq!(lit(&model), [false, false]);
+        assert!(!model.can_use(Control::Paused) && model.can_use(Control::Close));
+    }
+
+    #[test]
+    fn every_control_has_its_own_shortcut_on_the_little_keyboard() {
+        for control in CONTROLS {
+            assert_eq!(control_for(shortcut(control)), Some(control));
+            assert!(place_of_letter(shortcut(control)).is_some(), "{control:?}");
+        }
+        assert_eq!(control_for('Z'), None);
+    }
+
+    #[test]
+    fn arrow_keys_reach_everything() {
+        use Direction::*;
+        assert_eq!(neighbour(Control::Dim, Right), Some(Control::Bright));
+        assert_eq!(neighbour(Control::Bright, Right), None);
+        assert_eq!(neighbour(Control::Bright, Up), Some(Control::Paused));
+        assert_eq!(neighbour(Control::Dim, Down), Some(Control::TypingTime));
+        assert_eq!(
+            neighbour(Control::OverrideTime, Down),
+            Some(Control::ThisLaptop)
+        );
+        assert_eq!(neighbour(Control::StartWithWindows, Down), None);
+        // Start somewhere and keep going to every neighbour we haven't seen yet.
+        let mut seen = vec![Control::Automatic];
+        let mut i = 0;
+        while i < seen.len() {
+            for direction in [Left, Right, Up, Down] {
+                if let Some(next) = neighbour(seen[i], direction) {
+                    if !seen.contains(&next) {
+                        seen.push(next);
+                    }
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(seen.len(), CONTROLS.len());
+    }
+
+    /// How well a colour stands out: 1 = not at all, 21 = black on white. This is the
+    /// official formula (WCAG), which asks for at least 4.5 for normal text.
+    fn contrast(a: Colour, b: Colour) -> f32 {
+        let part = |x: f32| {
+            if x <= 0.03928 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let light = |c: Colour| 0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b);
+        let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn faded_text_can_still_be_read() {
+        for t in [Theme::at(0.0), Theme::at(1.0)] {
+            let faded = |colour| mix(colour, t.background, ASLEEP);
+            assert!(contrast(faded(t.text), t.background) >= 4.5);
+            assert!(contrast(faded(t.lit_text), faded(t.lit_face)) >= 4.5);
+            assert!(contrast(t.quiet_text, t.background) >= 4.5);
+        }
     }
 }

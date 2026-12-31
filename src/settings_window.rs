@@ -5,15 +5,15 @@
 //! calls a function it was given (`on_action`), and ui.rs does the rest.
 
 use crate::canvas::{
-    colour_edge, key_counts, let_windows_animate, position, style_frame, tidy_memory, to_dips,
-    Canvas, Painted,
+    colour_edge, is_repeat, key_counts, let_windows_animate, position, style_frame, tidy_memory,
+    to_dips, Canvas, Painted,
 };
 use crate::flight::{Flight, Stage};
 use crate::little_keyboard::{scan_code, Held};
 use crate::logic::{Contact, Level, Mode};
 use crate::settings::{Settings, OVERRIDE_LIMITS, TYPING_LIMITS, WINDOW_LIMITS};
 use crate::tray;
-use crate::view::{self, Control, Fonts, Look, Model, CONTROLS};
+use crate::view::{self, is_slider, Control, Direction, Fonts, Look, Model, CONTROLS};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -44,6 +45,17 @@ const GAP: f32 = 12.0;
 /// one for the window itself.
 const ANIMATION: usize = 1;
 const FLIGHT: usize = 2;
+/// Two more: save a slider you moved, and see whether you went to another program.
+const SAVE: usize = 3;
+const LOOK_AWAY: usize = 4;
+/// Save this long after the last step, in milliseconds. Holding an arrow key makes about
+/// 30 steps per second, and writing the file each time would be a waste.
+const SAVE_AFTER: u32 = 400;
+/// How long another window must be in front before ours goes away, in milliseconds.
+/// Windows sometimes puts something else in front for just a moment.
+const LOOK_AWAY_FOR: u32 = 100;
+/// How often we look after that, if we can't tell yet whether you are gone.
+const LOOK_AGAIN: u32 = 250;
 
 /// What you did in the window.
 #[derive(Clone, Copy)]
@@ -64,6 +76,15 @@ struct SettingsWindow {
     look: Look,
     hover: Option<Control>,
     press: Option<Control>,
+    /// What you used last, with the mouse or the keyboard. Tab and the arrow keys go on
+    /// from there.
+    last_used: Option<Control>,
+    /// Has a slider moved without being saved yet?
+    unsaved: bool,
+    /// How far the mouse wheel has turned towards its next step.
+    wheel: i32,
+    /// Does the window stay open when you click somewhere else? See `open`.
+    stays: bool,
     /// The keys you are holding down, to light them up on the little keyboard.
     held: Held,
     /// When the last animation step was drawn. `None` = nothing is moving.
@@ -98,12 +119,24 @@ fn with_open<R>(job: impl FnOnce(&mut SettingsWindow) -> R) -> Option<R> {
 /// Opens the window, or brings it to the front if it is open already.
 ///
 /// `icon` is where it comes from: the middle of the tray icon. `None` = we don't know.
-pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) -> Result<HWND> {
+///
+/// `stays` is about what happens when you click in another program. True = the window
+/// stays, like a normal one. False = it goes away by itself, like Windows' own pop-ups by
+/// the clock. That is for a window you open from the tray: to click the icon again, you
+/// often have to open the pop-up with hidden icons first, because it closes as soon as
+/// you use our window. If you drag or minimise the window, it stays after all.
+pub fn open(
+    model: Model,
+    icon: Option<POINT>,
+    stays: bool,
+    on_action: Rc<dyn Fn(Action)>,
+) -> Result<HWND> {
     let already_open = with_open(|open| {
         // If it is just flying away, call it back.
         if let Some((flight, _)) = &mut open.flight {
             flight.turn(false);
         }
+        open.stays |= stays; // `|=` is "or": once it stays, it keeps doing so
         open.window
     });
     if let Some(window) = already_open {
@@ -172,6 +205,10 @@ pub fn open(model: Model, icon: Option<POINT>, on_action: Rc<dyn Fn(Action)>) ->
             look: Look::goal(&model, None, None, &Held::NONE),
             hover: None,
             press: None,
+            last_used: None,
+            unsaved: false,
+            wheel: 0,
+            stays,
             held: Held::NONE,
             last_step: None,
             resizing: false,
@@ -224,8 +261,35 @@ pub fn is_in_sight() -> bool {
     }
 }
 
+/// Have you gone to another program, and not to KeyLight or a part of Windows itself?
+///
+/// The taskbar doesn't count because our tray icon is there. You may be about to click
+/// it again, or Windows' pop-up with hidden icons may still be open from the last click.
+///
+/// The Alt+Tab list, the Start menu and the lock screen don't count either: you only pass
+/// through those, and may come straight back. What they have in common is that they lie
+/// on top of all other windows, even when you use another one ("topmost").
+fn you_went_elsewhere() -> bool {
+    let mut process = 0;
+    unsafe {
+        let front = GetForegroundWindow();
+        GetWindowThreadProcessId(front, Some(&mut process));
+        // Sometimes nothing is in front, for example while the screen is locked.
+        let nothing = front.is_invalid();
+        // Our own windows are the tray menu and error messages.
+        let ours = process == GetCurrentProcessId();
+        let passing_through = GetWindowLongPtrW(front, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        !(nothing || ours || passing_through || tray::is_taskbar(front))
+    }
+}
+
 /// Sends the window back to the tray icon, if it is open. It closes when it gets there.
 pub fn close() {
+    // While one of our messages waits for an answer, the window behind it is disabled.
+    // Windows would take the message away together with this window, so answer it first.
+    if window().is_some_and(|window| !unsafe { IsWindowEnabled(window) }.as_bool()) {
+        return;
+    }
     if with_open(|open| open.take_off(true)) == Some(false) {
         close_now();
     }
@@ -572,12 +636,17 @@ impl SettingsWindow {
         };
         let _ = unsafe { TrackMouseEvent(&mut request) };
 
-        self.point_at(view::control_at(x, y));
+        self.point_at(self.control_at(x, y));
         // While a slider is held down, moving the mouse drags it.
         match self.press {
             Some(slider @ (Control::TypingTime | Control::OverrideTime)) => self.drag(slider, x),
             _ => None,
         }
+    }
+
+    /// Which control is here? One that can't be used now doesn't count.
+    fn control_at(&self, x: f32, y: f32) -> Option<Control> {
+        view::control_at(x, y).filter(|&control| self.model.can_use(control))
     }
 
     fn point_at(&mut self, control: Option<Control>) {
@@ -589,7 +658,8 @@ impl SettingsWindow {
 
     fn mouse_pressed(&mut self, x: f32, y: f32) -> Option<Action> {
         self.model.focus = None; // hide the focus ring when you use the mouse
-        self.press = view::control_at(x, y);
+        self.press = self.control_at(x, y);
+        self.last_used = self.press.or(self.last_used);
         self.refresh();
         match self.press {
             Some(slider @ (Control::TypingTime | Control::OverrideTime)) => self.drag(slider, x),
@@ -605,7 +675,7 @@ impl SettingsWindow {
             Control::TypingTime | Control::OverrideTime => Some(self.changed(true)),
             // Only counts if you let go on the same control. Moving away first is
             // the usual way to change your mind.
-            _ if view::control_at(x, y) == Some(pressed) => self.activate(pressed),
+            _ if self.control_at(x, y) == Some(pressed) => self.activate(pressed),
             _ => None,
         }
     }
@@ -613,9 +683,24 @@ impl SettingsWindow {
     /// Sets a slider to where the mouse is.
     fn drag(&mut self, slider: Control, x: f32) -> Option<Action> {
         let part = view::slider_fraction(x);
-        let ((min, max), step) = slider_range(slider);
+        let ((min, max), step, _) = slider_range(slider);
         let steps = (part * (max - min) as f32 / step as f32).round() as u32;
-        self.set_slider(slider, min + steps * step, false)
+        self.set_slider(slider, min + steps * step)
+    }
+
+    /// The mouse wheel turned above this spot. Up means more.
+    fn wheel_turned(&mut self, x: f32, y: f32, amount: i32) -> Option<Action> {
+        let slider = self.control_at(x, y).filter(|&c| is_slider(c));
+        let Some(slider) = slider else {
+            self.wheel = 0;
+            return None;
+        };
+        // One click of a wheel counts as 120. A touchpad sends many smaller amounts, so
+        // add them up until they are worth a step.
+        self.wheel += amount;
+        let steps = self.wheel / WHEEL_DELTA as i32;
+        self.wheel %= WHEEL_DELTA as i32;
+        self.move_slider(slider, steps)
     }
 
     // --- Keyboard ---
@@ -637,62 +722,156 @@ impl SettingsWindow {
     /// From now on we won't hear about keys coming up, so don't leave them lit.
     fn forget_keys(&mut self) {
         self.held = Held::NONE;
+        self.model.shortcuts = false;
         self.refresh();
     }
 
-    fn key_pressed(&mut self, key: VIRTUAL_KEY, shift: bool) -> Option<Action> {
-        let slider = match self.model.focus {
-            Some(c @ (Control::TypingTime | Control::OverrideTime)) => Some(c),
-            _ => None,
-        };
-        match (key, slider) {
-            (VK_TAB, _) => {
-                let count = CONTROLS.len();
-                let here = self
-                    .model
-                    .focus
-                    .and_then(|focus| CONTROLS.iter().position(|&c| c == focus));
-                // `%` (remainder) makes it go round: after the last comes the first.
-                let next = match (here, shift) {
-                    (None, false) => 0,
-                    (None, true) => count - 1,
-                    (Some(i), false) => (i + 1) % count,
-                    (Some(i), true) => (i + count - 1) % count,
-                };
-                self.model.focus = Some(CONTROLS[next]);
-                self.redraw();
-                None
-            }
-            (VK_SPACE | VK_RETURN, None) => {
-                let control = self.model.focus?;
-                self.look.tap(control);
-                self.refresh();
-                self.activate(control)
-            }
-            (VK_LEFT | VK_DOWN, Some(slider)) => self.nudge(slider, -1),
-            (VK_RIGHT | VK_UP, Some(slider)) => self.nudge(slider, 1),
-            (VK_HOME, Some(slider)) => self.set_slider(slider, 0, true),
-            (VK_END, Some(slider)) => self.set_slider(slider, u32::MAX, true),
-            (VK_ESCAPE, _) => self.activate(Control::Close),
-            _ => None,
+    /// Shows the shortcuts for as long as you hold Ctrl.
+    ///
+    /// We ask Windows which keys are down, at every key press. Keeping track ourselves
+    /// would go wrong if we ever missed that Ctrl came up: the next letter you typed
+    /// would then change a setting.
+    fn watch_ctrl(&mut self) {
+        // The AltGr key on many keyboards tells Windows that it is Ctrl and Alt together.
+        // You use it to type letters, so it isn't a shortcut.
+        let show = is_down(VK_CONTROL) && !is_down(VK_MENU); // "menu" is an old name for Alt
+        if self.model.shortcuts != show {
+            self.model.shortcuts = show;
+            self.refresh();
         }
     }
 
-    fn nudge(&mut self, slider: Control, direction: i32) -> Option<Action> {
-        let (_, step) = slider_range(slider);
+    fn key_pressed(&mut self, key: VIRTUAL_KEY, shift: bool, repeated: bool) -> Option<Action> {
+        if self.model.shortcuts {
+            // For letters, numbers and the space bar, Windows' number for a key is the
+            // same as the number of the character: 65 is both the A key and "A".
+            let letter = char::from(key.0 as u8);
+            if let Some(control) = view::control_for(letter) {
+                // Holding Ctrl+P mustn't pause and resume thirty times a second.
+                return if repeated {
+                    None
+                } else {
+                    self.use_shortcut(control)
+                };
+            }
+        }
+        // Where are you? If there is no ring yet, at whatever you used last.
+        let here = self.model.focus.or(self.last_used);
+        let slider = here.filter(|&c| is_slider(c));
+        match (key, slider) {
+            (VK_TAB, _) => self.next_control(here, shift),
+            (VK_SPACE | VK_RETURN, _) => {
+                // This one does need the ring: a space may also be part of a sentence
+                // you are typing to see the little keyboard light up.
+                let control = self.model.focus.filter(|&c| !is_slider(c))?;
+                self.look.tap(control);
+                self.refresh();
+                return self.activate(control);
+            }
+            (VK_LEFT, Some(slider)) => return self.nudge(slider, -1),
+            (VK_RIGHT, Some(slider)) => return self.nudge(slider, 1),
+            // Windows calls Page Up "prior" and Page Down "next".
+            (VK_PRIOR, Some(slider)) => return self.nudge(slider, slider_range(slider).2),
+            (VK_NEXT, Some(slider)) => return self.nudge(slider, -slider_range(slider).2),
+            // A thousand steps is more than any slider has, so this goes to the end.
+            (VK_HOME, Some(slider)) => return self.nudge(slider, -1000),
+            (VK_END, Some(slider)) => return self.nudge(slider, 1000),
+            (VK_LEFT, None) => self.go(here, Direction::Left),
+            (VK_RIGHT, None) => self.go(here, Direction::Right),
+            (VK_UP, _) => self.go(here, Direction::Up),
+            (VK_DOWN, _) => self.go(here, Direction::Down),
+            (VK_ESCAPE, _) => return self.activate(Control::Close),
+            _ => {}
+        }
+        None
+    }
+
+    /// Ctrl and a letter: the same as clicking that control.
+    fn use_shortcut(&mut self, control: Control) -> Option<Action> {
+        // Ctrl+P pauses, and Ctrl+P again resumes.
+        let control = match control {
+            Control::Paused if self.model.mode == Mode::Paused => Control::Automatic,
+            other => other,
+        };
+        if is_slider(control) {
+            self.focus_on(control); // now the arrow keys move it
+            return None;
+        }
+        self.look.tap(control);
+        self.refresh();
+        self.activate(control)
+    }
+
+    /// Puts the ring around a control.
+    fn focus_on(&mut self, control: Control) {
+        self.model.focus = Some(control);
+        self.last_used = Some(control);
+        self.redraw();
+    }
+
+    /// The Tab key: to the next control, or to the one before with Shift.
+    fn next_control(&mut self, here: Option<Control>, back: bool) {
+        // Going back is the same as going forward through the list in reverse.
+        let mut list: Vec<Control> = CONTROLS.into();
+        if back {
+            list.reverse();
+        }
+        let place = here.and_then(|here| list.iter().position(|&c| c == here));
+        // `cycle` makes the list go round: after the last comes the first.
+        let start = place.map_or(0, |i| i + 1);
+        let mut following = list.iter().copied().cycle().skip(start).take(list.len());
+        if let Some(next) = following.find(|&c| self.model.can_use(c)) {
+            self.focus_on(next);
+        }
+    }
+
+    /// An arrow key: to the control that lies in that direction.
+    fn go(&mut self, here: Option<Control>, towards: Direction) {
+        let Some(here) = here else {
+            return self.next_control(None, false); // the first one
+        };
+        let mut next = view::neighbour(here, towards);
+        while let Some(control) = next.filter(|&c| !self.model.can_use(c)) {
+            next = view::neighbour(control, towards); // skip it
+        }
+        // Nothing there? Then at least show where you are.
+        self.focus_on(next.unwrap_or(here));
+    }
+
+    /// Moves a slider with the keyboard.
+    fn nudge(&mut self, slider: Control, steps: i32) -> Option<Action> {
+        self.focus_on(slider);
+        self.move_slider(slider, steps)
+    }
+
+    /// Moves a slider by some steps, and makes sure that it will be saved.
+    fn move_slider(&mut self, slider: Control, steps: i32) -> Option<Action> {
+        let (_, step, _) = slider_range(slider);
         let now = match slider {
             Control::TypingTime => self.model.settings.typing_seconds,
             _ => self.model.settings.override_seconds,
         };
         // "saturating" = stop at zero instead of going below it.
-        let value = now.saturating_add_signed(direction * step as i32);
-        self.set_slider(slider, value, true)
+        let action = self.set_slider(slider, now.saturating_add_signed(steps * step as i32))?;
+        self.unsaved = true;
+        // Setting a timer that is already running starts it again. So this one only
+        // goes off once you have stopped.
+        unsafe { SetTimer(Some(self.window), SAVE, SAVE_AFTER, None) };
+        Some(action)
+    }
+
+    /// Saves a slider that was moved by `move_slider`.
+    fn save(&mut self) -> Option<Action> {
+        let _ = unsafe { KillTimer(Some(self.window), SAVE) };
+        // `take` hands us the old value and leaves `false` behind.
+        std::mem::take(&mut self.unsaved).then(|| self.changed(true))
     }
 
     // --- Changes ---
 
-    fn set_slider(&mut self, slider: Control, value: u32, finished: bool) -> Option<Action> {
-        let ((min, max), _) = slider_range(slider);
+    /// Moves a slider. It isn't saved yet, because you may not have finished.
+    fn set_slider(&mut self, slider: Control, value: u32) -> Option<Action> {
+        let ((min, max), _, _) = slider_range(slider);
         let value = value.clamp(min, max);
         let settings = &mut self.model.settings;
         let place = match slider {
@@ -704,7 +883,7 @@ impl SettingsWindow {
         }
         *place = value;
         self.redraw();
-        Some(self.changed(finished))
+        Some(self.changed(false))
     }
 
     fn changed(&self, finished: bool) -> Action {
@@ -716,6 +895,9 @@ impl SettingsWindow {
 
     /// A control was clicked, or chosen with the keyboard.
     fn activate(&mut self, control: Control) -> Option<Action> {
+        if !self.model.can_use(control) {
+            return None;
+        }
         // `PostMessageW` puts a message in our own queue, for after this one.
         // Closing right here would remove the window while we're still using it.
         let post = |message: u32, value: u32| {
@@ -725,8 +907,11 @@ impl SettingsWindow {
         let settings = &mut self.model.settings;
         let sources = &mut settings.sources;
         match control {
-            Control::Pause if self.model.mode == Mode::Automatic => return Some(Action::Pause),
-            Control::Pause => return Some(Action::Resume),
+            // Already so? Then there is nothing to do.
+            Control::Automatic if self.model.mode == Mode::Automatic => return None,
+            Control::Automatic => return Some(Action::Resume),
+            Control::Paused if self.model.mode == Mode::Paused => return None,
+            Control::Paused => return Some(Action::Pause),
             Control::Minimise => {
                 post(WM_SYSCOMMAND, SC_MINIMIZE);
                 return None;
@@ -765,11 +950,11 @@ impl SettingsWindow {
     }
 }
 
-/// A slider's limits, and how much one step is.
-fn slider_range(slider: Control) -> ((u32, u32), u32) {
+/// A slider's limits, how many seconds one step is, and how many steps Page Up takes.
+fn slider_range(slider: Control) -> ((u32, u32), u32, i32) {
     match slider {
-        Control::TypingTime => (TYPING_LIMITS, 1),
-        _ => (OVERRIDE_LIMITS, 10),
+        Control::TypingTime => (TYPING_LIMITS, 1, 5),
+        _ => (OVERRIDE_LIMITS, 10, 6), // 6 x 10 seconds is a minute
     }
 }
 
@@ -799,6 +984,40 @@ extern "system" fn window_procedure(
             }
             done
         }
+        WM_TIMER if wparam.0 == SAVE => {
+            tell_app(with_open(|open| open.save()));
+            done
+        }
+        WM_TIMER if wparam.0 == LOOK_AWAY => {
+            let may_go = with_open(|open| !open.stays) == Some(true);
+            if !may_go || you_went_elsewhere() {
+                let _ = unsafe { KillTimer(Some(window), LOOK_AWAY) };
+                if may_go {
+                    close();
+                }
+            } else {
+                unsafe { SetTimer(Some(window), LOOK_AWAY, LOOK_AGAIN, None) };
+            }
+            done
+        }
+        // Our window came to the front, or another one did. The lower half of `wparam`
+        // says which.
+        WM_ACTIVATE => {
+            let left = wparam.0 as u32 & 0xFFFF == WA_INACTIVE;
+            unsafe {
+                if left {
+                    SetTimer(Some(window), LOOK_AWAY, LOOK_AWAY_FOR, None);
+                } else {
+                    let _ = KillTimer(Some(window), LOOK_AWAY);
+                }
+                DefWindowProcW(window, message, wparam, lparam)
+            }
+        }
+        // You are dragging the window to a place of your own, so it's here to stay.
+        WM_MOVING => {
+            with_open(|open| open.stays = true);
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
         // The close button, Esc, Alt+F4 or "Close window" in the taskbar. Without this,
         // Windows would destroy the window at once.
         WM_CLOSE => {
@@ -814,6 +1033,16 @@ extern "system" fn window_procedure(
         WM_MOUSEMOVE => {
             let (x, y) = dips(window, position(lparam));
             tell_app(with_open(|open| open.mouse_moved(x, y)));
+            done
+        }
+        WM_MOUSEWHEEL => {
+            // Unlike the other mouse messages, this one gives a place on the screen.
+            let mut spot = position(lparam);
+            let _ = unsafe { ScreenToClient(window, &mut spot) };
+            let (x, y) = dips(window, spot);
+            // How far it turned is in the upper half of `wparam`, and can be negative.
+            let amount = i32::from((wparam.0 >> 16) as i16);
+            tell_app(with_open(|open| open.wheel_turned(x, y, amount)));
             done
         }
         WM_MOUSELEAVE => {
@@ -845,29 +1074,35 @@ extern "system" fn window_procedure(
             done
         }
         WM_KEYDOWN => {
-            let shift = unsafe { GetKeyState(VK_SHIFT.0.into()) } < 0;
             let key = VIRTUAL_KEY(wparam.0 as u16);
             tell_app(with_open(|open| {
                 open.key_went_down(scan_code(lparam.0));
+                open.watch_ctrl();
                 // `then` runs the closure only if the condition is true. It gives an
                 // Option of an Option here, and `flatten` makes that a single one.
                 key_counts(key, lparam)
-                    .then(|| open.key_pressed(key, shift))
+                    .then(|| open.key_pressed(key, is_down(VK_SHIFT), is_repeat(lparam)))
                     .flatten()
             }));
             done
         }
         WM_KEYUP => {
-            with_open(|open| open.key_came_up(scan_code(lparam.0)));
+            with_open(|open| {
+                open.key_came_up(scan_code(lparam.0));
+                open.watch_ctrl();
+            });
             done
         }
         // Keys pressed together with Alt, and Alt itself. Windows also needs these,
         // for example for Alt+F4.
         WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let code = scan_code(lparam.0);
-            with_open(|open| match message {
-                WM_SYSKEYDOWN => open.key_went_down(code),
-                _ => open.key_came_up(code),
+            with_open(|open| {
+                match message {
+                    WM_SYSKEYDOWN => open.key_went_down(code),
+                    _ => open.key_came_up(code),
+                }
+                open.watch_ctrl();
             });
             unsafe { DefWindowProcW(window, message, wparam, lparam) }
         }
@@ -937,6 +1172,7 @@ extern "system" fn window_procedure(
             with_open(|open| {
                 if wparam.0 as u32 == SIZE_MINIMIZED {
                     open.land();
+                    open.stays = true; // you want to find it in the taskbar later
                 }
                 open.redraw();
             });
@@ -954,12 +1190,22 @@ extern "system" fn window_procedure(
             // Take the state out first and drop it afterwards, when nothing is
             // borrowed any more.
             let state = OPEN.with(|open| open.try_borrow_mut().ok().and_then(|mut o| o.take()));
+            // Did you close the window right after moving a slider? Then save it now.
+            if let Some(open) = state.as_ref().filter(|open| open.unsaved) {
+                (open.on_action)(open.changed(true));
+            }
             drop(state);
             tidy_memory();
             done
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
+}
+
+/// Are you holding this key down?
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    // Windows sets the highest bit if so, which makes the number negative.
+    unsafe { GetKeyState(key.0.into()) < 0 }
 }
 
 /// Turns real pixels into the DIPs that view.rs works with.
@@ -1073,13 +1319,13 @@ mod tests {
             left: 0,
             top: 0,
             right: 460,
-            bottom: 996, // 1.5 times the normal height
+            bottom: 1077, // 1.5 times the normal height
         };
         // Up and down, the height decides, and the opposite side stays put.
         let new = keep_shape(start, WMSZ_BOTTOM, 300, 900);
-        assert_eq!((new.top, new.right, new.bottom), (0, 690, 996));
+        assert_eq!((new.top, new.right, new.bottom), (0, 690, 1077));
         let new = keep_shape(start, WMSZ_TOP, 300, 900);
-        assert_eq!((new.top, new.right, new.bottom), (0, 690, 996));
+        assert_eq!((new.top, new.right, new.bottom), (0, 690, 1077));
         let new = keep_shape(start, WMSZ_LEFT, 500, 900);
         assert_eq!((new.left, new.right), (-40, 460)); // no narrower than allowed
     }
